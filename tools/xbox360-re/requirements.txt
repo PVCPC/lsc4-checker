@@ -1,0 +1,7 @@
+# The tools every check runs on. Use exactly these, so everyone gets the same answers.
+# Python 3.14 or newer (older ones change signaling NaNs in float conversions; ppcrun.py refuses them).
+#   python3.14 -m venv venv && venv/bin/pip install -r tools/xbox360-re/requirements.txt
+capstone==5.0.9
+numpy==2.5.4
+pillow==13.0.0
+pypcode==4.0.1
