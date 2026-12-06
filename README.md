@@ -47,7 +47,7 @@ The self-test and the three tests need no game files.
 ## Known gaps
 
 The checker has known holes: results not compared when a spec names none, branch-coverage citations taken on trust,
-"strong" on functions with no branches, and others. They're listed in `docs/how-we-check.md` and are being fixed in
+"strong" on functions with no branches, and others. They're listed in `docs/checker-audit.md` and are being fixed in
 the main repository. Reports of new ones are welcome.
 
 ## Licence
