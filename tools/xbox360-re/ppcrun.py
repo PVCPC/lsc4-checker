@@ -67,7 +67,9 @@ _seen, _new = set(), []
 
 def _keep_coverage():
     if _new:
-        with open(os.path.join(COVERAGE, f'{os.getpid()}.txt'), 'a') as f:
+        # checker audit 2 M15: named by the RR row that ran (PPCRUN_COVERAGE_ROW, set by renderready_native.py), so
+        # coverage.py credits a function only from its own row's runs, not from another row whose check ran it.
+        with open(os.path.join(COVERAGE, f"{os.environ.get('PPCRUN_COVERAGE_ROW', '')}{os.getpid()}.txt"), 'a') as f:
             f.writelines(f'{pc:08X} {int(on)}\n' for pc, on in _new)
         _new.clear()
 
@@ -100,6 +102,18 @@ FAST_READ, FAST_PAGE, FAST_WRITE = set(), set(), set()
 
 def _sx(x, bits):
     return x - (1 << bits) if x >> (bits - 1) else x
+
+
+def _tdiv(x, y):
+    """x / y truncated toward zero, as divw / divd give it, in integers: a float quotient is wrong past 2^53 (checker
+    audit 2 L20: (2^62 + 1) / 1 gave 2^62)."""
+    q = abs(x) // abs(y)
+    return q if (x < 0) == (y < 0) else -q
+
+
+def _trem(x, y):
+    """The remainder that goes with _tdiv (the sign of x), in integers (math.fmod went through a float)."""
+    return x - y * _tdiv(x, y)
 
 
 def _made_nan(g, h):
@@ -160,8 +174,8 @@ def _falu(c, a, n, b, nb, o):
 # first input's size in bits, `M` its mask, `S` a signed reading (see Xex._alu, which these follow one for one).
 _INT_EXPR = {
     OP.COPY: 'a', OP.INT_ADD: 'a + b', OP.INT_SUB: 'a - b', OP.INT_MULT: 'a * b',
-    OP.INT_DIV: '(a // b if b else 0)', OP.INT_SDIV: '(int(_sx(a, B) / _sx(b, B)) if b else 0)',
-    OP.INT_REM: '(a % b if b else 0)', OP.INT_SREM: '(int(math.fmod(_sx(a, B), _sx(b, B))) if b else 0)',
+    OP.INT_DIV: '(a // b if b else 0)', OP.INT_SDIV: '(_tdiv(_sx(a, B), _sx(b, B)) if b else 0)',
+    OP.INT_REM: '(a % b if b else 0)', OP.INT_SREM: '(_trem(_sx(a, B), _sx(b, B)) if b else 0)',
     OP.INT_AND: 'a & b', OP.INT_OR: 'a | b', OP.INT_XOR: 'a ^ b',
     OP.INT_LEFT: '(a << b if b < B else 0)', OP.INT_RIGHT: '(a >> b if b < B else 0)',
     OP.INT_SRIGHT: '_sx(a, B) >> min(b, B - 1)', OP.INT_2COMP: '-a', OP.INT_NEGATE: '~a',
@@ -674,13 +688,14 @@ class Xex:
             return True
         if op == 63 and xo10 in (14, 814, 15, 815):
             # fctiw, fctid: to an integer by the rounding mode; fctiwz, fctidz: toward zero. Both saturate, and NaN
-            # gives the most negative integer (SLEIGH wraps out-of-range values and gives 0 for NaN).
+            # gives the most negative integer (SLEIGH wraps out-of-range values and gives 0 for NaN). The word goes in
+            # the low half sign-extended, as a real Xbox 360 does (hwvectors/fctiw*.txt; was zeros above it).
             fb = self.freg(b)
             n = 64 if xo10 in (814, 815) else 32
             lo, hi = -(1 << (n - 1)), (1 << (n - 1)) - 1
             to_int = math.trunc if xo10 in (15, 815) else round
             v = lo if math.isnan(fb) else max(lo, min(hi, to_int(fb) if math.isfinite(fb) else (hi if fb > 0 else lo)))
-            self.set(f'f{d}', v & ((1 << 64) - 1) if n == 64 else v & 0xFFFFFFFF)
+            self.set(f'f{d}', v & ((1 << 64) - 1))
             return True
         return False
 
@@ -908,9 +923,9 @@ class Xex:
         if c == OP.INT_SUB: return a - b
         if c == OP.INT_MULT: return a * b
         if c == OP.INT_DIV: return a // b if b else 0
-        if c == OP.INT_SDIV: return int(s(a) / s(b)) if b else 0
+        if c == OP.INT_SDIV: return _tdiv(s(a), s(b)) if b else 0
         if c == OP.INT_REM: return a % b if b else 0
-        if c == OP.INT_SREM: return int(math.fmod(s(a), s(b))) if b else 0
+        if c == OP.INT_SREM: return _trem(s(a), s(b)) if b else 0
         if c == OP.INT_AND: return a & b
         if c == OP.INT_OR: return a | b
         if c == OP.INT_XOR: return a ^ b

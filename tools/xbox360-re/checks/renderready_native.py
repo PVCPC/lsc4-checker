@@ -27,7 +27,9 @@
 #        (exit 1), its result line ending in `; <k> HUNG`. An exe hang is not compared or counted as dropped; ours
 #        gets the line HUNG, which matches nothing. ponytail: a single hook call that never returns is not stopped
 #        (RR_FN_TIMEOUT still ends the function in a run of several).
-import math, os, random, re, struct, subprocess, sys
+import functools, math, os, random, re, struct, subprocess, sys, zlib
+sys.path.append(os.path.join(os.path.dirname(os.path.abspath(__file__)), '..', '..'))
+from precheck_guards import narrowing, unreasoned   # checker audit M10: the spec keys a result line names as "narrowed by"
 
 PPC = not os.environ.get('TU8GUEST')
 if PPC:
@@ -55,6 +57,9 @@ class Dropped(GuestError):
 IMAGE_BASE = 0x82000000
 # Recompiled functions no spec calls: the fake function pointers seeded memory holds (hooked, never run).
 FAKE_FNS = (0x82657F98, 0x82140000, 0x82140060)
+# Seed kinds (Case.glob) that give a small number: kind -> (bytes, offset in each word, the values), for m7_bytes.
+KIND_VALS = {'n': (4, 0, range(8)), '4': (4, 0, range(4)), 'o': (4, 0, range(0, 64, 4)), 'U': (4, 0, range(103, 123)),
+             'N': (4, 0, (*range(130), 0xFFFFFFFF)), 'u': (2, 2, range(8)), 'b': (1, 0, range(2)), 'H': (2, 0, range(1, 4))}
 # RR_CALLCOUNT=1: how many times the exe side reached each callee, printed after a function's line (is every path run?).
 CALLCOUNT = {}
 STACK_TOP = 0x703F0000
@@ -67,11 +72,17 @@ VECCONSTS = {0x831AB6F0: (F, F, F, 0), 0x831AB6D0: (0, 0, 0, 0x3F800000), 0x831A
              0x831AB6E0: (0, 0, 0, F), 0x831AB710: (0, F, F, F), 0x831AB6B0: (F, 0, F, F), 0x831AB720: (F, F, 0, F)}
 
 # The specs. args: one letter per integer argument, r3 first: p a block, w any word, b 0 or 1, n 0..7, s a signed
+# floats may also be a string of kinds, one per float argument: 'f' a single (as a count gives), 'd' a full 64-bit double
+# (checker audit 4 L8; double_arg()). call_doubles: {callee: [float argument positions]} that callee takes as doubles: logged
+# as `D<16 hex digits>`, compared bit for bit. A stack pointer handed in (an argument at or above the entry r1): the bytes
+# from it up are compared like any memory (checker audit 4 L9; stack_out()).
 # small number, Y a word 8..43, J a ped event code (726, 364, 329, 734, 1302, 1900, 0, 735, 707, 711, 942, 738, 2107, 2111), z 0, l a list (every word a pointer to a block), v the vtable block (every word a fake function), o a word offset 0..0x3C. floats: float arguments (f1..). calls: the direct callees {address: (integer args, float
 # args)}; integer args as a tuple of register numbers logs those registers only (one the code leaves as it was
 # is not compared). vt: what an indirect call passes (integer args, float args). globals: [(address, bytes, kind)] seeded:
 # Two NaNs agree in an f1 result, call float arguments and float memory (the 'f' / 'F' / 'j' seeds, float_mem: [(address, size)],
 # float_out: [(argument, offset, size)], answer_floats: {callee: [(offset, size)]}); nan_strict (or RR_NANSTRICT=1) compares their bits.
+# In float memory the exe's word must be a quiet NaN (one the float unit can give; checker audit 3 L3). ponytail: the
+# per-call memory hash (call_mem_page, and renderready_cases.rs's) still takes any NaN there as one: a runner change.
 # ulp_floats: {callee: [float argument positions]}, ulp_mem: [(address, size)], ulp_out: [(argument, offset, size)]: the floats
 # that come from a normalisation (bredclan 2026-11-14: plain 1 / sqrt where the console has its rsqrt estimate), where a
 # result within `ulp_n` (default 1; not the spec-wide `ulp`) of the console's counts as a match; the run says how many cases needed it and the
@@ -152,7 +163,7 @@ VECCONSTS = {0x831AB6F0: (F, F, F, 0), 0x831AB6D0: (0, 0, 0, 0x3F800000), 0x831A
 # gets (fewer, 12 by default; past them every call gives dflt). imports: kernel import thunks the exe's stubs answer 0
 # unhooked (ours answers them 0 and does not log them). float_answers: (lo, hi): the answers floats in the range or 0.0.
 # fixed: {callee: answer} a callee's every answer. show_mem: {callee: [(register, bytes[, offset[, size register]])]} the bytes its pointer arguments point at, logged with the call (with a size register, any register, its value is the count, 1..256 or the run stops: 0x822CFC00's setter 0x828C8A50 takes (6, 0, 0, 7), its r7 being 4, 16 or 64). answer_values: words some answers take. texts: [(argument, [strings])]: a line at the argument's block. arg_or: [(argument, mask)]: bits always set. 'Y': a fake
-# function or 0. 'J': a pool as 'P' whose slots' +0x20 are blocks of small floats. 'D': a pool as 'g' whose slot block is never 0. ret: 'r3', 'f1' or None.
+# function or 0. 'J': a pool as 'P' whose slots' +0x20 are blocks of small floats. 'D': a pool as 'g' whose slot block is never 0. ret: 'r3', 'f1', 'r3:64', 'f1:d', 'v1' or 'void' (below).
 # ptrs: the share of seeded block words that are pointers into the blocks (code that follows pointer chains);
 # block: the six shared blocks' size (code that indexes records far into them).
 def arg_word(g, regs, i):
@@ -176,7 +187,11 @@ SPECS = {}
 
 # Edge values: the immediates the function compares against (cmpwi / cmplwi), each with its neighbours. Random
 # words almost never land on `n == 49` exactly, so an off-by-one port could pass on random inputs alone.
-_SIZES, _EDGES = None, {}
+# Checker audit 2 M9(a): the same for floats. A float compare against a constant (`dist < 25.6f`) is never tried at the
+# equal point by random floats, so `<` against `<=` passed. The single constants the function loads (lis + lfs, one
+# straight pass) and their neighbours one bit up and down join the edge words (so seeded memory holds them) and
+# _FEDGES[fn], which 15% of float arguments take.
+_SIZES, _EDGES, _FEDGES = None, {}, {}
 def edge_values(image, fn):
     global _SIZES
     if fn in _EDGES: return _EDGES[fn]
@@ -189,7 +204,7 @@ def edge_values(image, fn):
                 if n.isdigit(): _SIZES[int(a, 16)] = int(n)
         except OSError:
             pass
-    out = set()
+    out, fl, hi = set(), set(), {}
     for a in range(fn, fn + _SIZES.get(fn, 0x200), 4):
         o = a - IMAGE_BASE
         if not 0 <= o < len(image) - 3: break
@@ -198,7 +213,16 @@ def edge_values(image, fn):
             v = w & 0xFFFF
             if w >> 26 == 11 and v & 0x8000: v -= 0x10000
             out.update(((v - 1) & 0xFFFFFFFF, v & 0xFFFFFFFF, (v + 1) & 0xFFFFFFFF))
-    _EDGES[fn] = sorted(out)
+        elif w >> 26 == 15 and not (w >> 16) & 31:  # lis rD, imm
+            hi[(w >> 21) & 31] = (w & 0xFFFF) << 16
+        elif w >> 26 == 48 and (w >> 16) & 31 in hi:  # lfs fD, d(rA) with rA from a lis
+            k = (hi[(w >> 16) & 31] + (w & 0xFFFF) - ((w & 0x8000) << 1)) & 0xFFFFFFFF
+            if 0 <= k - IMAGE_BASE < len(image) - 3:
+                f = struct.unpack_from('>I', image, k - IMAGE_BASE)[0]
+                if f & 0x7F800000 != 0x7F800000:   # finite: a NaN or infinity is no edge
+                    fl.update(x for x in ((f - 1) & 0xFFFFFFFF, f, f + 1) if x & 0x7F800000 != 0x7F800000)
+    _FEDGES[fn] = sorted(fl)
+    _EDGES[fn] = sorted(out | fl)
     return _EDGES[fn]
 
 
@@ -218,13 +242,261 @@ def store_conditionals(fn):
         if w >> 26 == 31 and (((w >> 1) & 0x3FF in (150, 214) and w & 1) or (w >> 1) & 0x3FF in (84, 83, 178)):
             out.append((a, w))
     return out
+
+
+def reserve_loads(fn):
+    """The function's lwarx (opcode 31, xo 20), from its size in functions.csv: hooked only for sc_race."""
+    global _SC_IMAGE
+    if _SC_IMAGE is None:
+        _SC_IMAGE = open(IMAGE, 'rb').read()
+    out = []
+    for a in range(fn, fn + _SIZES.get(fn, 0x200), 4):
+        o = a - IMAGE_BASE
+        if not 0 <= o < len(_SC_IMAGE) - 3: break
+        w = struct.unpack_from('>I', _SC_IMAGE, o)[0]
+        if w >> 26 == 31 and (w >> 1) & 0x3FF == 20:
+            out.append((a, w))
+    return out
+_SA_MD = None
+def short_args(fn):
+    """Checker audit 2 L21: the argument registers fn's first block reads before writing them that its spec never sets
+    (r3 + len(args) .. r10, f1 + floats .. f13). The block ends at the first branch (the prologue's `mflr r12; bl` to
+    a register-save helper excepted). An unset one is 0 in every case: a port that drops it, or reads the wrong
+    one, matches. ponytail: the first block only; a later first read is not seen."""
+    import capstone
+    from capstone.ppc import PPC_REG_R0, PPC_REG_F0, PPC_OP_REG, PPC_OP_MEM
+    global _SA_MD
+    if _SA_MD is None:
+        _SA_MD = capstone.Cs(capstone.CS_ARCH_PPC, capstone.CS_MODE_BIG_ENDIAN | capstone.CS_MODE_64)
+        _SA_MD.detail = True
+    if _SC_IMAGE is None:
+        store_conditionals(fn)   # loads the image and _SIZES
+    s = SPECS[fn]
+    fn = s.get('at', fn)   # a second spec of one function (a key with low bits set) runs `at`
+    want = {PPC_REG_R0 + r: 'r%d' % r for r in range(3 + len(s['args']), 11)}
+    want.update({PPC_REG_F0 + f: 'f%d' % f for f in range(1 + s['floats'], 14)})
+    written, out, prev = set(), [], ''
+    for a in range(fn, fn + min(_SIZES.get(fn, 0x200), 0x400), 4):
+        o = a - IMAGE_BASE
+        if not 0 <= o < len(_SC_IMAGE) - 3: break
+        ins = next(_SA_MD.disasm(_SC_IMAGE[o:o + 4], a), None)
+        if ins is None:
+            continue                     # VMX128: no integer or float argument register
+        m = ins.mnemonic
+        if m.startswith('b') and not (m == 'bl' and prev == 'mflr'):   # `mflr r12; bl __savegprlr_N`: the prologue
+            break
+        prev = m
+        # capstone gives no read / write sets for PPC: the first register operand is written, except for stores,
+        # compares and moves to special registers (all read); rlwimi reads its target too; a memory base is read.
+        regs = [(x.reg if x.type == PPC_OP_REG else x.mem.base, x.type == PPC_OP_REG) for x in ins.operands
+                if x.type in (PPC_OP_REG, PPC_OP_MEM)]
+        dst = regs[0][0] if regs and regs[0][1] and not m.startswith(('st', 'cmp', 'fcmp', 'mt', 'tw', 'td', 'dcb')) else None
+        rd = [r for r, _ in regs if r != dst or m.startswith('rlwimi')]
+        out += [want[r] for r in rd if r in want and r not in written and want[r] not in out]
+        if dst is not None:
+            written.add(dst)
+    return out
+
+
+# Checker audit M13: instructions the console-exact runner does on a model that no console answer checks (README,
+# "Console-exact or emulator-exact"): the VMX128 dot products and multiply-adds (summing, rounding, NaN pick) and
+# ppcrun's FPSCR / CR1 / fctiw rounding guesses. A function holding one gets `emulator-exact: <ops>` on its result line, never
+# a fail. ponytail: the function's own code only (its size from functions.csv), not its callees'.
+# Checker audit 4 L10: also the ops done as the manual says with no console answer behind them: the float-to-word
+# conversions (a NaN gives 0), the round-to-integer forms, vupkd3d128 (Xenia's reading), fctid and fres.
+EMULATOR_EXACT = {'vmsum3fp128', 'vmsum4fp128', 'vmaddfp128', 'vnmsubfp128', 'vmaddcfp128',
+                  'mffs', 'mtfsf', 'mtfsfi', 'mtfsb0', 'mtfsb1', 'fctiw',
+                  'vctsxs', 'vctuxs', 'vcfpsxws128', 'vcfpuxws128', 'vrfin', 'vrfim', 'vrfip', 'vrfiz',
+                  'vrfin128', 'vrfim128', 'vrfip128', 'vrfiz128', 'vupkd3d128', 'fctid', 'fres'}
+
+
+def _emu_op(w, a, md):
+    """The mnemonic emulator_exact() looks up for one instruction word ('' for a word it does not read)."""
+    import vmx128dis
+    m = (vmx128dis.decode(w) or ' ').split(' ')[0] if w >> 26 in (4, 5, 6) else ''
+    if not m and w >> 26 in (4, 59, 63):                 # op 4: the plain VMX forms (vctsxs, vrfin) vmx128dis leaves
+        m = next((i.mnemonic for i in md.disasm(struct.pack('>I', w), a)), '')
+        if w >> 26 != 4 and m.endswith('.') and not m.startswith('mt'):
+            m = 'CR1 (%s)' % m     # a float record form: ppcrun keeps no FPSCR, so CR1 is not the console's
+    return m.rstrip('.') if m.rstrip('.') in EMULATOR_EXACT or m.startswith('CR1') else ''
+
+
+def emulator_exact(fn):
+    import capstone
+    if _SC_IMAGE is None:
+        store_conditionals(fn)   # loads the image and _SIZES
+    md = capstone.Cs(capstone.CS_ARCH_PPC, capstone.CS_MODE_BIG_ENDIAN | capstone.CS_MODE_64)
+    out = set()
+    for a in range(fn, fn + _SIZES.get(fn, 0x200), 4):
+        o = a - IMAGE_BASE
+        if not 0 <= o < len(_SC_IMAGE) - 3: break
+        out.add(_emu_op(struct.unpack_from('>I', _SC_IMAGE, o)[0], a, md))
+    return sorted(out - {''})
+
+
+# Globals the function stores to (board row Z4a, the mutation pilot): a store of the value a word already holds shows
+# nothing (most image globals are 0, and so is much of what is stored: 0x8217D7E0's `stw 0` to 0x82BFA130 could be
+# left out of a port unseen). So half the cases first give each such byte a non-zero value (RR_NO_GSEED=1: not), unless
+# the spec seeds it. Found by one straight pass over the function's code (its size from functions.csv): lis / addi /
+# ori / mr constants followed into D-form stores and stmw. Branches are not followed, so a base gone stale at a join
+# can add a byte the function never stores: harmless, both sides are given it.
+_GSTORES = {}
+_ST_SIZE = {36: 4, 37: 4, 38: 1, 39: 1, 44: 2, 45: 2, 52: 4, 53: 4, 54: 8, 55: 8}
+_ST31 = {151, 183, 215, 247, 407, 439, 149, 181, 663, 695, 727, 759, 983, 918, 662, 231, 135, 167, 199, 487, 150, 214}
+_ST31_UPDATE = {183, 247, 439, 181, 695, 759}
+
+
+def global_stores(image, fn):
+    """The image bytes (IMAGE_BASE up to the image's end) fn stores to through a constant base, as runs (address, n)."""
+    if fn not in _GSTORES:
+        _const_scan(image, fn)
+    return _GSTORES[fn]
+
+
+# Checker audit 2 M6: globals the function loads were left at their image value unless the spec seeded them (mostly 0:
+# a port reading 0x82AAA034 for the exe's 0x82AAA030, or leaving the term out, matched). global_loads: the (address,
+# size) of each load fn makes through a constant base into a writable section (.data, BINKDATA; the read-only .rdata
+# and .text are the game's own constants), from the same straight pass. A quarter of the cases give every such byte
+# the spec does not seed a random word's (run(): the case's own kind of word, pointers into the blocks included).
+# Checker audit 2 M7: arg_loads: the (argument, offset, size) of each load through an entry argument register (r3..r10,
+# or a copy of one made by mr), an object's +0 (its vtable) left out. A stub's answer may change those words and the
+# loaded globals (run()), so a port that reads one before a call and uses its stale copy after it shows.
+_GLOADS, _ALOADS, _WRITABLE = {}, {}, []
+_LD_SIZE = {32: 4, 33: 4, 34: 1, 35: 1, 40: 2, 41: 2, 42: 2, 43: 2, 48: 4, 49: 4, 50: 8, 51: 8}
+
+
+def global_loads(image, fn):
+    if fn not in _GLOADS:
+        _const_scan(image, fn)
+    return _GLOADS[fn]
+
+
+def arg_loads(image, fn):
+    if fn not in _ALOADS:
+        _const_scan(image, fn)
+    return _ALOADS[fn]
+
+
+def writable(image, a):
+    """a lies in a writable data section of the image (its PE section table: .data or BINKDATA)."""
+    if not _WRITABLE:
+        try:
+            pe = struct.unpack_from('<I', image, 0x3C)[0]
+            s0 = pe + 24 + struct.unpack_from('<H', image, pe + 20)[0]
+            for i in range(struct.unpack_from('<H', image, pe + 6)[0]):
+                o = s0 + 40 * i
+                vs, va = struct.unpack_from('<II', image, o + 8)
+                if image[o:o + 8].rstrip(b'\0') in (b'.data', b'BINKDATA'):
+                    _WRITABLE.append((IMAGE_BASE + va, IMAGE_BASE + va + vs))
+        except struct.error:
+            pass
+        _WRITABLE.append((0, 0))     # (parsed: not again)
+    return any(lo <= a < hi for lo, hi in _WRITABLE)
+
+
+def _const_scan(image, fn):
+    """global_stores, global_loads and arg_loads in one straight pass over fn's code."""
+    edge_values(image, fn)   # loads _SIZES
+    k, out, gl, al = {}, set(), set(), set()
+    ar = {3 + i: i for i in range(8)}                    # registers still holding an entry argument (its index)
+
+    def kill(r):
+        k.pop(r, None)
+        ar.pop(r, None)
+    for a in range(fn, fn + _SIZES.get(fn, 0), 4):
+        o = a - IMAGE_BASE
+        if not 0 <= o < len(image) - 3:
+            break
+        w = struct.unpack_from('>I', image, o)[0]
+        op, d, ra = w >> 26, (w >> 21) & 31, (w >> 16) & 31
+        simm = (w & 0xFFFF) - ((w & 0x8000) << 1)
+        ln = _LD_SIZE.get(op) or (8 if op == 58 and w & 3 in (0, 1) else 4 if op == 58 else 4 * (32 - d) if op == 46 else 0)
+        if ln:                                           # a load (D-form, lmw): its base as it was before the load
+            off = simm & ~3 if op == 58 else simm
+            if ra in k:
+                at = (k[ra] + off) & 0xFFFFFFFF
+                if writable(image, at) and writable(image, at + ln - 1):
+                    gl.add((at, ln))
+            elif ra in ar and op != 46 and off:
+                al.add((ar[ra], off, ln))
+        n = _ST_SIZE.get(op) or (8 if op == 62 and w & 3 in (0, 1) else 4 * (32 - d) if op == 47 else 0)
+        if n:                                            # a store
+            if op == 62:
+                simm &= ~3
+            if ra in k:
+                at = (k[ra] + simm) & 0xFFFFFFFF
+                if IMAGE_BASE <= at and at + n <= IMAGE_BASE + len(image):
+                    out.update(range(at, at + n))
+                if op in (37, 39, 45, 53, 55) or op == 62 and w & 3 == 1:
+                    k[ra] = at
+            if op in (37, 39, 45, 53, 55) or op == 62 and w & 3 == 1:
+                ar.pop(ra, None)
+            continue
+        xo = (w >> 1) & 0x3FF
+        if op in (14, 15):                               # addi / addis (li / lis when rA is 0)
+            if ra == 0 or ra in k:
+                k[d] = ((k[ra] if ra else 0) + (simm << 16 if op == 15 else simm)) & 0xFFFFFFFF
+                ar.pop(d, None)
+            else:
+                kill(d)
+        elif op in (24, 25):                             # ori / oris: rA = rS | imm
+            if d in k:
+                k[ra] = k[d] | ((w & 0xFFFF) << (16 if op == 25 else 0))
+                ar.pop(ra, None)
+            else:
+                kill(ra)
+        elif op == 31 and xo == 444 and d == (w >> 11) & 31:   # mr
+            if d in k:
+                k[ra] = k[d]
+            else:
+                k.pop(ra, None)
+            if d in ar:
+                ar[ra] = ar[d]
+            else:
+                ar.pop(ra, None)
+        elif op == 31 and xo in _ST31:                   # indexed stores: only an update form writes a register
+            if xo in _ST31_UPDATE:
+                kill(ra)
+        elif op in (16, 18, 19):                         # branches: a call (LK) leaves the volatile registers unknown
+            if w & 1:
+                # (the prologue's register-save helper, its first word a store off r1 / r12, keeps the arguments)
+                t = (a + (w & 0x3FFFFFC) - ((w & 0x2000000) << 1)) & 0xFFFFFFFF if op == 18 else 0
+                tw = struct.unpack_from('>I', image, t - IMAGE_BASE)[0] if 0 <= t - IMAGE_BASE < len(image) - 3 else 0
+                save = tw >> 26 in (36, 54, 62) and (tw >> 16) & 31 in (1, 12)
+                for r in (0, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12):
+                    k.pop(r, None)
+                    if not save:
+                        ar.pop(r, None)
+        elif op in (49, 51):                             # lfsu / lfdu
+            kill(ra)
+        elif op in (32, 34, 40, 42, 58):                 # lwz lbz lhz lha ld: rD (ldu: rA too)
+            kill(d)
+            if op == 58 and w & 3 == 1:
+                kill(ra)
+        elif op == 46:                                   # lmw
+            for r in range(d, 32):
+                kill(r)
+        elif op not in (4, 10, 11, 48, 50, 59, 63):      # (vector, compares, lfs / lfd, float: no GPR written)
+            kill(d)                                      # anything else: what it may write is unknown
+            kill(ra)
+    runs_ = []
+    for x in sorted(out):
+        if runs_ and runs_[-1][0] + runs_[-1][1] == x:
+            runs_[-1][1] += 1
+        else:
+            runs_.append([x, 1])
+    _GSTORES[fn] = [tuple(r) for r in runs_]
+    _GLOADS[fn], _ALOADS[fn] = sorted(gl), sorted(al)
+
+
 # Callees taking 64-bit values in r3 and r4 (the pad readers: a 12-byte input by value). Their calls always compare
 # r3, r4 and the upper halves too, shown as registers 11 and 12: a port passes those as args[8] and args[9].
 WIDE_ARGS = {0x822B7958, 0x822B7A50, 0x822B7BA0, 0x822B7B28, 0x822B7A08, 0x822B7AE0}
 
 
-def trim_stale(e, r, callees):
-    """The exe's call log cut, call by call, to the arguments ours passed to those callees (marked short by ours)."""
+def trim_stale(e, r, callees, ok=None):
+    """The exe's call log cut, call by call, to the arguments ours passed to those callees (marked short by ours), and
+    only where ok(callee, the exe's values, how many ours passed) holds when it is given."""
     pat = re.compile(r'([0-9a-f]+)\(([^()]*)\)')
     ours = pat.findall(r.split(' | ')[1]) if r.count(' | ') >= 2 else []
     head, _, rest = e.partition(' | ')
@@ -234,6 +506,8 @@ def trim_stale(e, r, callees):
         o = next(it, None)
         if o and o[0] == m.group(1) and int(m.group(1), 16) in callees and o[1].endswith('?'):
             n = o[1].count(',') + 1
+            if ok and not ok(int(m.group(1), 16), m.group(2).split(','), n):
+                return m.group(0)
             return f"{m.group(1)}({','.join(m.group(2).split(',')[:n])}?)"
         return m.group(0)
     return head + ' | ' + pat.sub(cut, calls) + ' | ' + tail
@@ -246,6 +520,11 @@ def spec(addr, **kw):
             kw.pop(k, None)
     kw.setdefault('args', '')
     kw.setdefault('floats', 0)
+    if isinstance(kw['floats'], str):
+        # checker audit 4 L8: floats='fd': one kind per float argument, 'd' a full double (`doubles`: their positions).
+        assert set(kw['floats']) <= {'f', 'd'}, f"{addr:08X}: floats={kw['floats']!r}: a count, or kinds 'f' / 'd'"
+        kw['doubles'] = tuple(i for i, k in enumerate(kw['floats']) if k == 'd')
+        kw['floats'] = len(kw['floats'])
     kw.setdefault('calls', {})
     for a in WIDE_ARGS & set(kw['calls']):
         kw['calls'][a] = ((3, 4, 11, 12),) + tuple(kw['calls'][a][1:])
@@ -255,6 +534,33 @@ def spec(addr, **kw):
     SPECS[addr] = kw
 
 
+# Checker audit 5 H2: the spec files below run in these globals, and no hash covers what they do outside a row's spec.
+# None may rebind a name the harness holds before them, an attribute of a tools/ module loaded by then or of a module
+# the harness holds (struct, math, os...), or set an environment variable (snp's spec() wrapper is put back, so it
+# passes); a function's code and defaults count as the function. Checked when loading ends
+# (the harness stops), and before a proof line is written (_rebound: also the names the harness binds after them).
+def _who(v):
+    return v, getattr(v, '__code__', None), getattr(v, '__defaults__', None), getattr(v, '__kwdefaults__', None)
+
+
+def _harness_now(mods=True):
+    here = os.path.normcase(os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))) + os.sep   # tools/
+    out = {k: _who(v) for k, v in list(globals().items())}
+    held = {id(v) for v in globals().values() if isinstance(v, type(os))}
+    for m in list(sys.modules.values()) if mods else ():
+        if m is not sys.modules.get(__name__) and (id(m) in held or os.path.normcase(os.path.abspath(getattr(m, '__file__', None) or '/')).startswith(here)):
+            out.update({(m.__name__, k): _who(v) for k, v in list(vars(m).items())})
+    if mods:
+        out['os.environ'] = (frozenset(os.environ.items()),)
+    return out
+
+
+def _changed(was, now):
+    return sorted(str(k) for k, w in was.items() if k not in now or any(a is not b and not (type(a) is frozenset and a == b)
+                                                                       for a, b in zip(w, now[k])))
+
+
+_PRE_SPECS = _harness_now()
 exec(open(os.path.join(os.path.dirname(os.path.abspath(__file__)), 'renderready_specs.py')).read())
 exec(open(os.path.join(os.path.dirname(os.path.abspath(__file__)), 'renderready_specs_vh4.py')).read())
 exec(open(os.path.join(os.path.dirname(os.path.abspath(__file__)), 'renderready_specs_vh3.py')).read())
@@ -323,19 +629,99 @@ exec(open(os.path.join(os.path.dirname(os.path.abspath(__file__)), 'renderready_
 exec(open(os.path.join(os.path.dirname(os.path.abspath(__file__)), 'renderready_specs_fr4g.py')).read())
 exec(open(os.path.join(os.path.dirname(os.path.abspath(__file__)), 'renderready_specs_fr4g3a.py')).read())
 exec(open(os.path.join(os.path.dirname(os.path.abspath(__file__)), 'renderready_specs_fr4g2b2.py')).read())
+exec(open(os.path.join(os.path.dirname(os.path.abspath(__file__)), 'renderready_specs_fox24.py')).read())
 exec(open(os.path.join(os.path.dirname(os.path.abspath(__file__)), 'renderready_specs_texturereaders.py')).read())
 exec(open(os.path.join(os.path.dirname(os.path.abspath(__file__)), 'renderready_specs_tiny.py')).read())
 exec(open(os.path.join(os.path.dirname(os.path.abspath(__file__)), 'renderready_specs_tiny2.py')).read())
 exec(open(os.path.join(os.path.dirname(os.path.abspath(__file__)), 'renderready_specs_tiny3.py')).read())
 exec(open(os.path.join(os.path.dirname(os.path.abspath(__file__)), 'renderready_specs_tiny4.py')).read())
 exec(open(os.path.join(os.path.dirname(os.path.abspath(__file__)), 'renderready_specs_grcvp.py')).read())
+exec(open(os.path.join(os.path.dirname(os.path.abspath(__file__)), 'renderready_specs_boundargs.py')).read())
 exec(open(os.path.join(os.path.dirname(os.path.abspath(__file__)), 'renderready_specs_r821land.py')).read())
 exec(open(os.path.join(os.path.dirname(os.path.abspath(__file__)), 'renderready_specs_untested.py')).read())
 exec(open(os.path.join(os.path.dirname(os.path.abspath(__file__)), 'renderready_specs_glass.py')).read())
+# The sky's lighting controllers, its two deleting destructors, the lighting variable caches and a triangle's edge
+# (lightctl, skyteardown, effectvarcaches, triedge).
+exec(open(os.path.join(os.path.dirname(os.path.abspath(__file__)), 'renderready_specs_lightctl.py')).read())
 exec(open(os.path.join(os.path.dirname(os.path.abspath(__file__)), 'renderready_specs_failinghi.py')).read())
 exec(open(os.path.join(os.path.dirname(os.path.abspath(__file__)), 'renderready_specs_failinghi2.py')).read())
+exec(open(os.path.join(os.path.dirname(os.path.abspath(__file__)), 'renderready_specs_ptxdomops.py')).read())
 exec(open(os.path.join(os.path.dirname(os.path.abspath(__file__)), 'renderready_specs_ptxdomain.py')).read())
+exec(open(os.path.join(os.path.dirname(os.path.abspath(__file__)), 'renderready_specs_ptxdomainobjects.py')).read())
+exec(open(os.path.join(os.path.dirname(os.path.abspath(__file__)), 'renderready_specs_ptxkeyframedata.py')).read())
+# The particle event and timeline leaves, and the prop and bias-link leaves (MB-particles-017).
+exec(open(os.path.join(os.path.dirname(os.path.abspath(__file__)), 'renderready_specs_ptxevent.py')).read())
+exec(open(os.path.join(os.path.dirname(os.path.abspath(__file__)), 'renderready_specs_ptxbias.py')).read())
+# MB-particles-015: the particle classes' model and sprite objects, the game-wide rule lists and vertex declaration,
+# the manager's frame state and emitter walk, and the pointer array's heap and insertion steps.
+exec(open(os.path.join(os.path.dirname(os.path.abspath(__file__)), 'renderready_specs_ptxmodelclass.py')).read())
+exec(open(os.path.join(os.path.dirname(os.path.abspath(__file__)), 'renderready_specs_ptxglobals.py')).read())
+exec(open(os.path.join(os.path.dirname(os.path.abspath(__file__)), 'renderready_specs_ptxemitwalk.py')).read())
+exec(open(os.path.join(os.path.dirname(os.path.abspath(__file__)), 'renderready_specs_ptxsortsteps.py')).read())
 exec(open(os.path.join(os.path.dirname(os.path.abspath(__file__)), 'renderready_specs_aud9.py')).read())
+exec(open(os.path.join(os.path.dirname(os.path.abspath(__file__)), 'renderready_specs_aud10.py')).read())
+exec(open(os.path.join(os.path.dirname(os.path.abspath(__file__)), 'renderready_specs_dcops.py')).read())
+exec(open(os.path.join(os.path.dirname(os.path.abspath(__file__)), 'renderready_specs_boundcallbacks.py')).read())
+# The sky dome's and its procedural control's records and classes (skydomectl).
+exec(open(os.path.join(os.path.dirname(os.path.abspath(__file__)), 'renderready_specs_skyctl.py')).read())
+exec(open(os.path.join(os.path.dirname(os.path.abspath(__file__)), 'renderready_specs_radiohud.py')).read())
+# A spec names its result: ret='r3' / 'f1', or ret='void' for a function that returns nothing (checker audit H3: a
+# result named by neither was never compared, so a port returning anything passed). void_results.csv lists the specs
+# void_results.py found returning nothing from the exe's code; any other spec naming none fails before a case runs.
+VOID_RESULTS = {int(l.split(',')[0], 16) for l in
+                open(os.path.join(os.path.dirname(os.path.abspath(__file__)), 'void_results.csv')).read().split()[1:]}
+# Checker audit 2 H5, the harness half: h5_ret.csv (h5_ret.py, from the exe's code) names the result of the specs
+# void_results.csv listed on too little evidence: r3 / f1 (a caller is shown to read it), or void with its reason (every
+# caller drops it). A spec naming its own ret keeps it; '?' (no caller shown to read it, even when the function hands
+# back a callee's answer, or can't be decided) changes nothing: the result is not compared, and the map flags the row
+# "return value not checked".
+# Checker audit 5 M8: a spec's own ret='void' was a hand statement nothing checked. h5_ret.py also lists the void specs
+# a game caller is shown to read r3 / f1 after (and only those): that register is compared, whatever the spec says.
+# One no caller is shown to read keeps its void (h5_ret.py lists none of those, so the map does not flag them).
+# SPEC_RET: each spec's ret as its file wrote it, before this (h5_ret.py reads it).
+SPEC_RET = {_k: _s['ret'] for _k, _s in SPECS.items()}
+H5_RET = {int(_l.split(',')[0], 16): _l.split(',', 2)[1:] for _l in open(os.path.join(
+    os.path.dirname(os.path.abspath(__file__)), 'h5_ret.csv'), encoding='utf-8').read().splitlines()[1:]}
+for _k, (_r, _why) in H5_RET.items():
+    if _r != '?' and _k in SPECS and (SPECS[_k]['ret'] is None or SPECS[_k]['ret'] == 'void' and _r != 'void'):
+        SPECS[_k]['ret'] = _r
+# A callee a spec lists as (0, 0) logs no argument, so only "a call happened" was compared (checker audit M4: the right
+# function called with the wrong object or flag matched). call_args.csv (call_args.py, from the exe's code) lists those
+# whose code reads argument registers: they are logged with the call on both sides (integer registers as a tuple, the
+# float count). noargs={callee: 'reason'}: a callee left at none, the reason saying why what its code reads is no
+# argument. Callees whose arguments drive the answers (answer_order, answer_if, calls_when, list_ops, relist_on) and
+# queries keep the spec's own choice.
+CALL_ARGS = {}
+for _l in open(os.path.join(os.path.dirname(os.path.abspath(__file__)), 'call_args.csv')).read().split()[1:]:
+    _a, _i, _f = _l.split(',')
+    CALL_ARGS[int(_a, 16)] = (tuple(int(x) for x in _i.split('.') if x) or 0, int(_f))
+# Checker audit 2 M8: for every listed callee, not only those logging none: the registers its code reads are added to
+# those the spec logs (after them, an upper half's place kept), and its float count raised to the csv's. short_ok
+# callees (printf-likes, whose stale registers trim_stale cuts by ours' count) keep the spec's too.
+for _s in SPECS.values():
+    _keep = set(_s.get('noargs', {})) | set(_s.get('queries', ())) | set(_s.get('answer_order', ())) | \
+        set(_s.get('answer_if', {})) | set(_s.get('calls_when', {})) | set(_s.get('list_ops', {})) | \
+        set(_s.get('relist_on', {})) | set(_s.get('short_ok', ()))
+    _new = {}
+    for a, cs in _s['calls'].items():
+        if a not in CALL_ARGS or a in _keep:
+            continue
+        _lg = tuple(cs[0]) if isinstance(cs[0], tuple) else tuple(range(3, 3 + cs[0]))
+        _ci = CALL_ARGS[a][0]
+        _add = tuple(r for r in (_ci if isinstance(_ci, tuple) else range(3, 3 + _ci)) if r not in _lg)
+        if _add or CALL_ARGS[a][1] > cs[1]:
+            _u = tuple(r for r in _lg if r < 11) + _add + tuple(r for r in _lg if r >= 11)
+            _new[a] = (_u or 0, max(cs[1], CALL_ARGS[a][1])) + tuple(cs[2:])
+    if _new:
+        _s['calls'] = {**_s['calls'], **_new}   # (specs built in a loop can share one calls dict)
+# Results wider than r3's low half and f1 as a single (checker audit M5): ret='r3:64' compares all 64 bits of r3,
+# 'f1:d' f1 as a double (its 16 hex digits), 'v1' the four lanes of v1. Ours gives them with
+# gta4_data::native::wide_result; a port that gives none claims r3 zero-extended / f1 widened exactly (v1: nothing,
+# which matches nothing). wide_results.csv (wide_results.py, from the callers in the exe's code) lists the specs whose
+# result a caller reads wider than their ret compares: such a spec fails before a case runs unless it names that ret
+# or gives ret_why='reason'.
+WIDE_RESULTS = {int(l.split(',')[0], 16): l.split(',')[1] for l in
+                open(os.path.join(os.path.dirname(os.path.abspath(__file__)), 'wide_results.csv')).read().split()[1:]}
 
 
 _PACK_F, _UNPACK_I = struct.Struct('>f').pack, struct.Struct('>I').unpack
@@ -347,6 +733,55 @@ def f32bits(x):
 
 def bitsf32(w):
     return struct.unpack('>f', struct.pack('>I', w))[0]
+
+
+def f32sat(x):
+    """f32bits for a double past a single's range: the infinity it rounds to (struct raises there)."""
+    try:
+        return f32bits(x)
+    except OverflowError:
+        return 0x7F800000 if x > 0 else 0xFF800000
+
+
+def double_arg(rng, s, single):
+    """Checker audit 4 L8: a float argument of kind 'd' for one case, from the single the spec's float keys drew for it
+    (float_range / float_values / float_sets / float_finite still hold: under them it is that value or one inside the
+    range). A quarter of the cases keep the single; a quarter take a double next to it (one a single cannot hold, which
+    rounds back to it: a port that rounds its argument to f32 misses these); the rest a plain double, any 64 bits
+    (NaNs quieted, as the float arguments are), an edge (an infinity, the NaN, -0.0, the smallest and largest doubles)
+    or a size no single reaches."""
+    k = rng.random()
+    if k < 0.25 or single != single:
+        return single
+    if k < 0.5 and abs(single) != math.inf:
+        # (under float_range: toward the range's middle, so it stays inside)
+        return math.nextafter(single, sum(s['float_range']) / 2 if 'float_range' in s else rng.choice((-math.inf, math.inf)))
+    if 'float_range' in s:
+        return single if 'float_values' in s or 'float_sets' in s else rng.uniform(*s['float_range'])
+    if k < 0.7 or s.get('float_finite') and k < 0.85:
+        return rng.uniform(-100, 100)
+    if k < 0.8 and not s.get('float_finite'):
+        w = rng.getrandbits(64)
+        if w & 0x7FF0000000000000 == 0x7FF0000000000000 and w & 0xFFFFFFFFFFFFF:
+            w |= 0x8000000000000                         # a NaN: quiet
+        return struct.unpack('>d', struct.pack('>Q', w))[0]
+    if k < 0.9 and not s.get('float_finite'):
+        return rng.choice((math.inf, -math.inf, math.nan, -0.0, 5e-324, 2.2250738585072014e-308, 1.7976931348623157e308))
+    return rng.choice((-1, 1)) * rng.uniform(1, 10) * 10.0 ** rng.choice((39, 100, 300, -46, -100, -300))
+
+
+STACK_HI = 0x70400000
+
+
+def stack_out(words, sp):
+    """Checker audit 4 L9: where the compared part of the stack starts for one case, or None. The stack
+    (0x70000000-0x70400000) is left out of the memory compare: the exe's own frame, and above the entry r1 the
+    argument save area it may fill (r1 + 0x14 .. 0x54) and its stack arguments, have no counterpart in a port. But a
+    result written through a pointer into the caller's frame does: when a case hands the function such a pointer
+    (`words`: its integer arguments and stack argument words; one at or above the entry r1 `sp`), every byte from the
+    lowest one up to the stack's end is compared as any other memory is, on both sides (the `SO` line tells ours)."""
+    at = [w for w in words if sp <= w < STACK_HI]
+    return min(at) if at else None
 
 
 class FloatWords(set):
@@ -418,6 +853,7 @@ class Case:
         self.lines = ['c']
         self.blocks = []
         self.edges = []         # edge_values of the function: a share of words and small numbers are these
+        self.vals = {}          # address -> (bytes, [values]): what the spec seeds there (a list, or a kind in KIND_VALS); m7_bytes
 
     def word(self):
         return self.words(1)[0]
@@ -490,10 +926,40 @@ class Case:
         """n seeded words (as `words`), big-endian."""
         return struct.pack('>%dI' % n, *self.words(n))
 
+    def m7_bytes(self, r, at, n):
+        """The checker audit 2 M7 disturbance's n fresh bytes at `at`, from the generator r. A word the spec gives values
+        (vals: a list, or a kind such as 'n') takes another of them: a seeded word in their place made a loop's count,
+        read again after a call, nearly always huge, and the case ran to the instruction cap (Stalled). Any other word,
+        or one whose values are all what it holds now, takes a seeded word's last n bytes, as before. m7_redrawn: whether
+        the last call took a spec value (the WK line's ` v`, counted in the result line)."""
+        self.m7_redrawn = False
+        for a in range(at, at - 4, -1):
+            nb, vals = self.vals.get(a, (0, ()))
+            if a + nb >= at + n:
+                try:
+                    old = self.g.read(at, n)
+                except GuestError:
+                    break
+                alt = [b for b in ((v & 0xFFFFFFFF).to_bytes(4, 'big')[4 - nb:][at - a:at - a + n] for v in vals) if b != old]
+                if alt:
+                    self.m7_redrawn = True
+                    return r.choice(alt)
+                break
+        self.rng, rs = r, self.rng
+        try:
+            return self.word_bytes(2)[8 - n:]
+        finally:
+            self.rng = rs
+
     def put(self, a, data):
         # A field of a null pointer: nothing to plant there; the exe faults on it and the case is dropped.
         if (a & 0xFFFFFFFF) < 0x10000:
             return
+        if self.vals:
+            # Bytes put over a word with the spec's values (set after this put by its own seeding): that set no longer holds.
+            a_, e_ = a & 0xFFFFFFFF, (a & 0xFFFFFFFF) + len(data)
+            for k in [k for k, (nb, _) in self.vals.items() if k < e_ and a_ < k + nb]:
+                del self.vals[k]
         self.mem.put(a, data)
         self.g.write(a, data)
         self.lines.append(f'm {a:x} {data.hex()}')
@@ -820,6 +1286,10 @@ class Case:
         else:
             data = bytes(n)
         self.put(addr, data)
+        if isinstance(kind, str) and kind in KIND_VALS:
+            nb, off, vals = KIND_VALS[kind]
+            for a in range(addr, addr + len(data), 4):
+                self.vals[(a + off) & 0xFFFFFFFF] = (nb, vals)
 
 
 STALLED_EXIT = 75   # renderready_cases.rs: a case of ours ran over RR_CASE_SECS
@@ -840,6 +1310,13 @@ def run_cases(runner, root, lines, name='', number=lambda i: i, hung=None):
         done = out.stdout.splitlines()
         got += done
         if out.returncode != STALLED_EXIT or len(done) >= len(cases):
+            # RR_OURS_HASH=<file>: a line per chunk of cases (function, first case, how many, a hash of ours' answers
+            # as the runner printed them, NaN bits and all). The same commit run on two hosts must write the same
+            # lines; a line that differs is a port whose answer depends on the host CPU (0x825482E0: x86 and arm64
+            # picked different NaNs), which the compare alone shows only where the spec compares those bits.
+            if os.environ.get('RR_OURS_HASH'):
+                with open(os.environ['RR_OURS_HASH'], 'a') as f_:
+                    f_.write(f"{name} {number(0)} {len(got)} {zlib.crc32(chr(10).join(got).encode()):08x}" + chr(10))
             return out, got
         print(f'HANG {name} case {number(len(got))}: ours still ran after RR_CASE_SECS ({CASE_SECS} s)', flush=True)
         if hung is not None:
@@ -883,9 +1360,8 @@ if not os.environ.get('RR_NO_STACK'):
 # and the RR_ settings. Only our side is run again. Off without RR_CACHE; RR_NOCACHE=1 ignores it for one run.
 # Not used with the options that read the exe side's live state (RR_PCCOV, RR_COV, RR_CALLCOUNT, RR_REPLAY,
 # RR_STATES, RR_STOP_KEPT, RR_SHOW, PPCRUN_COVERAGE, a function's blocks).
-# ponytail: a spec function's globals are followed one level down only; a change two calls deep in a spec helper is
-# missed. Run with RR_NOCACHE=1 (the weekly full recheck does) if in doubt.
-_CACHE_SKIP_ENV = {'RR_RUNNER', 'RR_RUNNER_NM', 'RR_JOBS', 'RR_FN_TIMEOUT', 'RR_FN_MIN', 'RR_BAD', 'RR_WIDTH',
+# The spec's part of the key is spec_hash: the whole spec, its helpers' helpers too (checker audit 5 M12).
+_CACHE_SKIP_ENV = {'RR_RUNNER', 'RR_RUNNER_NM', 'RR_OURS_HASH', 'RR_JOBS', 'RR_FN_TIMEOUT', 'RR_FN_MIN', 'RR_BAD', 'RR_WIDTH',
                    'RR_EXACT', 'RR_NANEQ', 'RR_NANSTRICT', 'RR_CACHE', 'RR_NOCACHE', 'RR_DUMP', 'RR_DUMP_SEEDED',
                    'RR_REL_DETAIL', 'RR_WORDS_WHY', 'RR_FAILFAST', 'RR_SEED', 'RR_SEEDS', 'RR_CASES'}
 _CACHE_LIVE_ENV = ('RR_PCCOV', 'RR_COV', 'RR_CALLCOUNT', 'RR_REPLAY', 'RR_STATES', 'RR_STOP_KEPT', 'RR_SHOW',
@@ -910,7 +1386,9 @@ FAILFAST = bool(os.environ.get('RR_FAILFAST'))
 
 
 def topup_cov(kept):
-    if TOPUP and PPC and os.environ.get('PPCRUN_COVERAGE'):
+    # Coverage (PPCRUN_COVERAGE) keeps only what the compared cases ran, with or without RR_TOPUP (checker audit M6:
+    # without it a dropped case's branches counted, so a local run's coverage.csv row could read strong).
+    if PPC and os.environ.get('PPCRUN_COVERAGE'):
         import ppcrun
         if not hasattr(ppcrun, '_topup_keep'):
             ppcrun._topup_keep, ppcrun._keep_coverage = ppcrun._keep_coverage, lambda: None
@@ -921,21 +1399,28 @@ def topup_cov(kept):
             ppcrun._new.clear()
 
 
-def _stable(x, depth=0):
-    """A value's content as plain data, functions by their code, for hashing."""
+def _stable(x, depth=0, cut=None):
+    """A value's content as plain data, functions by their code, for hashing. cut: a list told what this may leave out
+    (data past 6 levels, a partial's function, an object's fields: why; a function: (it, its depth)) for spec_hash."""
     if depth > 6:
+        if cut is not None: cut.append('depth')
         return '...'
     if hasattr(x, '__code__'):
         g = getattr(x, '__globals__', {})
-        names = {n: _stable(g[n], depth + 1) for n in x.__code__.co_names if n in g and not isinstance(g[n], type(os))}
-        return ('fn', _code(x.__code__), tuple(_stable(c.cell_contents, depth + 1) for c in (x.__closure__ or ())),
-                _stable(x.__defaults__, depth + 1), tuple(sorted(names.items(), key=lambda t: t[0])) if depth < 2 else ())
+        names = {n: _stable(g[n], depth + 1, cut if depth < 2 else None) for n in x.__code__.co_names if n in g and not isinstance(g[n], type(os))
+                 and n not in ('__file__', '__cached__', '__spec__', '__loader__')}   # machine paths: same spec, same key on every machine
+        if cut is not None: cut.append((x, depth))
+        return ('fn', _code(x.__code__), tuple(_stable(c.cell_contents, depth + 1, cut) for c in (x.__closure__ or ())),
+                _stable(x.__defaults__, depth + 1, cut), tuple(sorted(names.items(), key=lambda t: t[0])) if depth < 2 else ())
     if isinstance(x, dict):
-        return ('d', tuple(sorted(((repr(k), _stable(v, depth + 1)) for k, v in x.items()), key=lambda t: t[0])))
+        return ('d', tuple(sorted(((repr(k), _stable(v, depth + 1, cut)) for k, v in x.items()), key=lambda t: t[0])))
     if isinstance(x, (list, tuple)):
-        return (type(x).__name__, tuple(_stable(v, depth + 1) for v in x))
+        return (type(x).__name__, tuple(_stable(v, depth + 1, cut) for v in x))
     if isinstance(x, (set, frozenset)):
-        return ('s', tuple(sorted(repr(_stable(v, depth + 1)) for v in x)))
+        return ('s', tuple(sorted(repr(_stable(v, depth + 1, cut)) for v in x)))
+    if cut is not None and (isinstance(x, (functools.partial, memoryview)) or
+                            type(x).__repr__ is object.__repr__ and hasattr(x, '__dict__') and not isinstance(x, type)):
+        cut.append(type(x).__name__)
     return repr(x)
 
 
@@ -968,7 +1453,7 @@ def cache_path(fn, seed, n, plant_every, image):
         h.update(repr((PPC, os.environ.get('TU8GUEST'))).encode())
         _TOOLS_KEY = h.hexdigest()
     try:
-        spec_key = repr(_stable(SPECS[fn]))
+        spec_key = spec_hash(fn)
     except Exception:
         return None
     k = hashlib.sha256(f'{_TOOLS_KEY} {fn:08X} {seed} {n} {plant_every}'.encode() + spec_key.encode()).hexdigest()[:24]
@@ -976,14 +1461,228 @@ def cache_path(fn, seed, n, plant_every, image):
     return os.path.join(os.environ['RR_CACHE'], f'{fn:08X}_s{seed}_n{n}_{k}.pkl')
 
 
+# Stack memory handed to an answered callee (board row Z4a, the mutation pilot): a pointer into the function's own
+# frame (addi rN, r1, d) passed to a callee the check answers is logged as a number, but what the function put there
+# was not compared at all (0x822129A8 fills a struct at r1 + 0x70 for 0x82210C70: 22 of its mutants lived). So each
+# such argument now shows its bytes with the call, as a show_mem entry would (RR_NO_STACKSHOW=1: not): from the
+# pointer up to the next frame object the function points at (another addi rN, r1, d) or the start of the saved
+# registers, at most 256 bytes. Only where every call of that callee in the function passes the frame there (an
+# indirect call: every indirect call) and the call's log shows that register, so the bytes shown are always the
+# frame's. Found by one straight pass over the code (its size from functions.csv); a frame with no stwu, or a
+# register reloaded in between, shows nothing. The exe's stack is cleared after each case, as ours starts each case
+# with a fresh one, so bytes the function never writes read 0 on both sides.
+# Checker audit 2 M8: an indirect call compared only the spec's `vt` (r3 by default) and a kernel import thunk was
+# answered 0 with nothing logged (audit 2 L19): `obj->vtable->SetState(obj, 3, true)` ported as `(obj, 2, false)`, or a
+# port leaving out RtlLeaveCriticalSection, matched. call_sites(fn): for each bctrl in fn, the argument registers its
+# site sets (r3 always, then up to the highest of r4..r10 written and not read since, straight back to the block's
+# start; f1.. the same), which that call logs on top of the spec's; for each kernel import thunk fn calls (bl), the
+# fewest registers any of its sites sets that way, logged with every call to it (run(): the thunk becomes a callee
+# answered 0, as the exe's stub answers it, on both sides). ponytail: a register set in an earlier block is not seen,
+# so the count is a lower bound; one between r3 and the highest written is taken as passed (the ABI's order).
+_CALLSITES = {}
+
+
+def _is_thunk(image, t):
+    w_ = lambda x: struct.unpack_from('>I', image, x - IMAGE_BASE)[0] if 0 <= x - IMAGE_BASE < len(image) - 3 else 0
+    return w_(t) >> 24 == 1 and w_(t + 8) == 0x7D6903A6 and w_(t + 12) == 0x4E800420
+
+
+def call_sites(image, fn):
+    if fn in _CALLSITES:
+        return _CALLSITES[fn]
+    _CALLSITES[fn] = ({}, {})
+    if not PPC:
+        return _CALLSITES[fn]
+    import void_results as vr_
+    from call_args import VMX128_MEM
+    from capstone.ppc import PPC_REG_R0, PPC_REG_F0
+    edge_values(image, fn)   # loads _SIZES
+    ind, imp = _CALLSITES[fn]
+    for pc in range(fn, fn + _SIZES.get(fn, 0), 4):
+        k_, t_ = vr_.branch(pc)
+        if k_ != 'call' or not (type(t_) is not int or _is_thunk(image, t_)):
+            continue
+        last, a = {}, pc - 4
+        while a >= fn and pc - a <= 256 and vr_.branch(a)[0] is None:
+            acc = vr_.access(a)
+            if acc is None:
+                break
+            w_ = vr_.W(a)
+            if w_ >> 26 == 4 and (w_ & 0x7F3) in VMX128_MEM:
+                # A VMX128 load / store reads its rA / rB, which capstone can't decode (a frame address in r10 is no argument).
+                acc = ({PPC_REG_R0 + ((w_ >> 16) & 31), PPC_REG_R0 + ((w_ >> 11) & 31)} - {PPC_REG_R0}, set())
+            for r in acc[0]:
+                last.setdefault(r, 'r')
+            for r in acc[1]:
+                last.setdefault(r, 'w')
+            a -= 4
+        ints = max([2] + [r - PPC_REG_R0 for r, v in last.items() if v == 'w' and PPC_REG_R0 + 4 <= r <= PPC_REG_R0 + 10])
+        fl = max([0] + [r - PPC_REG_F0 for r, v in last.items() if v == 'w' and PPC_REG_F0 + 1 <= r <= PPC_REG_F0 + 13])
+        if type(t_) is int:
+            imp[t_] = min(imp.get(t_, 99), max(ints, 3 if last.get(PPC_REG_R0 + 3) == 'w' else 2))
+        elif ints > 3 or fl:
+            ind[pc] = (ints, fl)
+    return _CALLSITES[fn]
+
+
+_STACKPTR = {}
+INDIRECT = 'indirect'
+
+
+def stack_ptr_args(image, fn):
+    """{callee (or INDIRECT): {register: bytes}}: the arguments that are always a pointer into fn's frame."""
+    if fn in _STACKPTR:
+        return _STACKPTR[fn]
+    edge_values(image, fn)   # loads _SIZES
+    word = lambda a: struct.unpack_from('>I', image, a - IMAGE_BASE)[0] if 0 <= a - IMAGE_BASE < len(image) - 3 else 0
+    frame = save = 0
+    r12 = None
+    k, sites, bases = {}, {}, set()
+    for a in range(fn, fn + _SIZES.get(fn, 0), 4):
+        w = word(a)
+        op, d, ra = w >> 26, (w >> 21) & 31, (w >> 16) & 31
+        simm = (w & 0xFFFF) - ((w & 0x8000) << 1)
+        if not frame:
+            # The prologue: the saved registers' extent below the entry r1 (std / stw / stfd at -d(r1), or -d(r12)
+            # with r12 = r1 - x for the save helpers, the helper's own first store when it is called), then stwu.
+            if op == 37 and d == 1 and ra == 1:
+                frame = -simm
+                continue
+            if op == 14 and d == 12 and ra == 1:
+                r12 = simm
+            for w_ in ((w, word(a + ((w & 0x3FFFFFC) - ((w & 0x2000000) << 1)))) if op == 18 else (w,)):
+                op_, ra_ = w_ >> 26, (w_ >> 16) & 31
+                d_ = (w_ & 0xFFFF) - ((w_ & 0x8000) << 1)
+                if op_ in (36, 38, 44, 52, 54, 62) and d_ < 0:
+                    if ra_ == 1:
+                        save = max(save, -(d_ & ~3 if op_ == 62 else d_))
+                    elif ra_ == 12 and r12 is not None:
+                        save = max(save, -(r12 + (d_ & ~3 if op_ == 62 else d_)))
+            continue
+        xo = (w >> 1) & 0x3FF
+        if op == 14 and ra == 1 and d != 1:              # addi rD, r1, d: a pointer into the frame
+            if 0 <= simm < frame:
+                k[d] = simm
+                bases.add(simm)
+            else:
+                k.pop(d, None)
+        elif op == 31 and xo == 444 and d == (w >> 11) & 31:   # mr
+            if d in k:
+                k[ra] = k[d]
+            else:
+                k.pop(ra, None)
+        elif op == 18 and w & 3 == 1 or op == 19 and xo == 528 and w & 1:   # bl / bctrl
+            to = (a + (w & 0x3FFFFFC) - ((w & 0x2000000) << 1)) & 0xFFFFFFFF if op == 18 else INDIRECT
+            sites.setdefault(to, []).append({r: k[r] for r in range(3, 11) if r in k})
+            for r in (0, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12):
+                k.pop(r, None)
+        elif op in (36, 38, 44, 52, 54, 62, 48, 50, 4, 10, 11, 16, 18, 19, 59, 63) or op == 31 and xo in (
+                151, 215, 407, 149, 663, 727, 983, 231, 0, 32, 467, 144):
+            pass                                         # writes no GPR (plain stores, float loads, compares, ...)
+        elif op in (32, 34, 40, 42) or op == 58 and w & 3 != 1:
+            k.pop(d, None)
+        else:
+            k.pop(d, None)
+            k.pop(ra, None)
+    out = {}
+    top = frame - save
+    for to, on in sites.items():
+        for r in range(3, 11):
+            if not all(r in s_ for s_ in on):
+                continue
+            nb = min(min([b for b in bases if b > s_[r]] + [top]) - s_[r] for s_ in on)
+            if nb > 0:
+                out.setdefault(to, {})[r] = min(nb, 256)
+    _STACKPTR[fn] = out
+    return out
+
+
+# Spec keys whose end compare allows more than exact bytes and NaN-agreeing floats (tolerances, bounds, estimates): no
+# call_mem for them (checker audit 2 H4; their memory is still compared at the end).
+CALL_MEM_OFF = {'ulp_floats', 'ulp_mem', 'ulp_out', 'ulp_shown', 'rel_floats', 'tol_out', 'tol_mem', 'tol_ptr', 'tol_argptr',
+                'tol_fn', 'ulp_flush', 'scaled_ret', 'scaled_show', 'scaled_out', 'rel_mem', 'scaled_div', 'ulp_words',
+                'word_bound', 'skip_words', 'shown_bound', 'step_bound', 'est_sites', 'denorm_in'}
+
+
+def call_mem_page(n, old, new, xm, fw):
+    """One page's share of call_mem_hash: crc32 of its number and each run of changed bytes (offset, length, bytes),
+    bytes in xm left out, a NaN in a float word (fw: its offsets) taken as 7fc00000; 0 when nothing changed.
+    renderready_cases.rs (call_mem) does the same."""
+    if fw:
+        old, new = bytearray(old), bytearray(new)
+        for o in fw:
+            for b_ in (old, new):
+                w = int.from_bytes(b_[o:o + 4], 'big')
+                if w & 0x7F800000 == 0x7F800000 and w & 0x7FFFFF:
+                    b_[o:o + 4] = b'\x7f\xc0\x00\x00'
+    out, i = [n.to_bytes(4, 'big')], 0
+    while i < 4096:
+        if not i & 63 and old[i:i + 64] == new[i:i + 64]:
+            i += 64
+            continue
+        if old[i] == new[i] or xm and xm[i]:
+            i += 1
+            continue
+        j = i + 1
+        while j < 4096 and old[j] != new[j] and not (xm and xm[j]):
+            j += 1
+        out.append(i.to_bytes(2, 'big') + (j - i).to_bytes(2, 'big') + bytes(new[i:j]))
+        i = j
+    return zlib.crc32(b''.join(out)) if len(out) > 1 else 0
+
+
+def call_mem_hash(g, cmx, cache):
+    """The non-stack bytes the exe changed since the case began (ppcguest's written pages against their first-write
+    copies), as the sum of each page's call_mem_page; cache: {page: (its bytes, its share)}."""
+    xm, fp = cmx
+    h = 0
+    for n, old in g._before.items():
+        if 0x70000 <= n < 0x70400 or n >= 0xFFFF0:
+            continue
+        new = g.ram[n]
+        if new == old:
+            continue
+        hit = cache.get(n)
+        if hit is None or hit[0] != new:
+            hit = cache[n] = (bytes(new), call_mem_page(n, old, new, xm.get(n), fp.get(n)))
+        h += hit[1]
+    return h & 0xFFFFFFFF
+
+
 def run(g, image, fn, sp_entry, rng):
     s = SPECS[fn]
     # enter: where the exe side is entered when the spec's key has no entry of its own (a jump table: its parent); ours runs the key's arm.
     # at: the function the spec runs, when its key is another (a second spec of one function: a chain with inline).
     fn = s.get('at', fn)
+    if PPC and 'enter' not in s:
+        # Kernel imports the function calls (call_sites; checker audit 2 L19: the exe's thunks answered 0 and logged
+        # nothing, so a port that dropped one or passed it the wrong lock matched): each logged like any callee, with the
+        # registers its call sites set (their lowest), answered 0 with f1 left alone as the thunk does. A spec's own
+        # `imports` keeps only those reached from deeper down (inline callees).
+        imp_ = {t: n for t, n in call_sites(image, fn)[1].items() if t not in s['calls']}
+        if imp_:
+            s = dict(s, calls={**s['calls'], **{t: (tuple(range(3, n + 1)) or 0, 0) for t, n in imp_.items()}},
+                     fixed={**s.get('fixed', {}), **{t: 0 for t in imp_}},
+                     imports=[t for t in s.get('imports', ()) if t not in imp_],
+                     keeps_f1=list(s.get('keeps_f1', ())) + list(imp_))
+    if not os.environ.get('RR_NO_STACKSHOW') and 'enter' not in s:
+        # Pointers into the frame handed to answered callees: their bytes shown with the call (stack_ptr_args).
+        sm_ = {a: list(on) for a, on in s.get('show_mem', {}).items()}
+        for to, regs_ in stack_ptr_args(image, fn).items():
+            for a in ([x for x in FAKE_FNS if x not in s['calls'] and x != fn] if to == INDIRECT else
+                      [to] if to in s['calls'] else []):
+                # Only the registers the call's log shows (its arguments), each once.
+                ni_ = (s['calls'][a] if a in s['calls'] else s['vt'])[0]
+                logged = set(ni_) if isinstance(ni_, tuple) else set(range(3, 3 + ni_))
+                have = {e[0] for e in sm_.get(a, ())}
+                sm_.setdefault(a, []).extend((r, nb) for r, nb in sorted(regs_.items()) if r in logged and r not in have)
+        sm_ = {a: on for a, on in sm_.items() if on}
+        if sm_:
+            s = dict(s, show_mem=sm_)
     c = Case(rng, g, sp_entry)
     c.ptrs, c.block = s.get('ptrs', 0), s.get('block', 0)
     c.edges = edge_values(image, fn)
+    c.fedges = _FEDGES.get(fn, [])
     c.seed()
     for off in s.get('zero_at', ()):
         # A word cleared in every seeded block (a list's link, so that lists through the blocks end).
@@ -995,10 +1694,12 @@ def run(g, image, fn, sp_entry, rng):
         # global_values: [(address, [values])]: a word most cases give one of the values (a kind a table walk tests).
         if rng.random() < 0.85:
             c.put(a, struct.pack('>I', rng.choice(vals) & 0xFFFFFFFF))
+        c.vals[a] = (4, vals)
     for a, vals in s.get('global_always', ()):
         # global_always: [(address, [values])]: every case gives that word one of the values (a layout the code indexes
         # stack buffers by, which a random one would overrun).
         c.put(a, struct.pack('>I', rng.choice(vals) & 0xFFFFFFFF))
+        c.vals[a] = (4, vals)
     args = [c.arg(k) for k in s['args']]
     for i, vals in s.get('arg_values', {}).items():
         # arg_values: {argument: [values]}: most cases give that argument one of the values (a kind a switch tests).
@@ -1023,7 +1724,11 @@ def run(g, image, fn, sp_entry, rng):
         # stack_args: [(offset, kind)]: arguments past r10, seeded in the caller's frame at the entry r1 + offset.
         # An int: that word; a list: one of those words, for this case.
         if isinstance(kind, list):
-            kind = rng.choice(kind)
+            vals_, kind = kind, rng.choice(kind)
+            if all(isinstance(x_, int) for x_ in vals_):
+                c.put(sp_entry + off, struct.pack('>I', kind & 0xFFFFFFFF))
+                c.vals[(sp_entry + off) & 0xFFFFFFFF] = (4, vals_)
+                continue
         if isinstance(kind, int):
             c.put(sp_entry + off, struct.pack('>I', kind & 0xFFFFFFFF))
             continue
@@ -1053,6 +1758,7 @@ def run(g, image, fn, sp_entry, rng):
         # every case with field_values_always (a layout the game always keeps, e.g. a table's extremes inside it).
         if (s.get('field_values_always') or rng.random() < 0.85) and (args[i] + off) & 0xFFFFFFFF >= 0x10000:
             c.put((args[i] + off) & 0xFFFFFFFF, struct.pack('>I', rng.choice(vals) & 0xFFFFFFFF))
+        c.vals[(args[i] + off) & 0xFFFFFFFF] = (4, vals)
     def plant(base, node, parent=0, rebase=0):
         # tree / gtree / answer_tree: objects laid out by a dict {offset: what}: what is a dict (a fresh block, sized
         # by its keys or '_n', the pointer put there), a list (one of them, chosen per case), an int (that word), a
@@ -1063,6 +1769,7 @@ def run(g, image, fn, sp_entry, rng):
             if not isinstance(off, int):
                 continue
             at = (base + off) & 0xFFFFFFFF
+            vals_ = what if isinstance(what, list) and all(isinstance(x_, int) for x_ in what) else None
             if isinstance(what, list):
                 what = rng.choice(what)
             if isinstance(what, dict):
@@ -1077,6 +1784,8 @@ def run(g, image, fn, sp_entry, rng):
                 c.put(at, what + b'\0')
             elif isinstance(what, int):
                 c.put(at, struct.pack('>I', what & 0xFFFFFFFF))
+                if vals_:
+                    c.vals[at] = (4, vals_)
             elif isinstance(what, tuple) and what[0] == 'parent':
                 # ('parent',): that word is the address of the block holding the pointer here (a back link).
                 c.put(at, struct.pack('>I', parent))
@@ -1123,9 +1832,11 @@ def run(g, image, fn, sp_entry, rng):
     for a, node in s.get('gtree', {}).items():
         # gtree: {address: node}: laid out at a global. A list: one of its items per case, an int that word there.
         if isinstance(node, list):
-            node = rng.choice(node)
+            vals_, node = node, rng.choice(node)
             if isinstance(node, int):
                 c.put(a, struct.pack('>I', node & 0xFFFFFFFF))
+                if all(isinstance(x_, int) for x_ in vals_):
+                    c.vals[a] = (4, vals_)
                 continue
         plant(a, node)
     if s.get('snap') and SNAPS and rng.random() < s['snap'].get('share', 0.1):
@@ -1194,8 +1905,12 @@ def run(g, image, fn, sp_entry, rng):
         w_ = rng.choice(picks)
         fixed[a] = args[w_[1]] if isinstance(w_, tuple) else w_ & 0xFFFFFFFF
     # answer_if's value may be a list: one of them picked for the case (a chain of name tests, each name the one
-    # matched in some cases); rng is drawn only then, so other specs' cases are unchanged.
-    aif_ = {a: (i, rng.choice(v) if isinstance(v, (list, tuple)) else v, w) for a, (i, v, w) in s.get('answer_if', {}).items()}
+    # matched in some cases); rng is drawn only then, so other specs' cases are unchanged. It may also be a function
+    # fn(rng, case, args), called after the build: the value for the case, chosen with what the case already holds (a
+    # failed allocation picked by its size only where the case's flags reach no other request of that size); it may
+    # put words of its own, as a build does.
+    aif_ = {a: (i, v(rng, c, args) if callable(v) else rng.choice(v) if isinstance(v, (list, tuple)) else v, w)
+            for a, (i, v, w) in s.get('answer_if', {}).items()}
     subs_ = []
     for at, off, size, flds, vals in s.get('sub_blocks', ()):
         # sub_blocks: [(argument or ('g', address), offset, bytes, [(offset, kind)], [(offset, [values])])]: a fresh
@@ -1247,7 +1962,12 @@ def run(g, image, fn, sp_entry, rng):
             floats = list(rng.choice(s['float_sets']))
         if 'float_values' in s and rng.random() < 0.7:
             floats = [rng.choice(s['float_values']) for _ in range(s['floats'])]
+    elif c.fedges:
+        # checker audit 2 M9(a): 15% of float arguments one of the function's own float constants or a neighbour
+        floats = [bitsf32(rng.choice(c.fedges)) if rng.random() < 0.15 else f for f in floats]
     floats = [bitsf32(f32bits(f)) for f in floats]
+    for i_ in s.get('doubles', ()):
+        floats[i_] = double_arg(rng, s, floats[i_])      # checker audit 4 L8 (drawn only for a spec with a 'd')
     c.fargs = list(floats)
     for i, rate in s.get('arg_zero', {}).items():
         # arg_zero: {argument: share}: that share of cases pass 0 for the argument (its fields were seeded first).
@@ -1413,6 +2133,34 @@ def run(g, image, fn, sp_entry, rng):
         for a in s['calls']:
             for off in STACK_READS.get(a, ()):
                 show_abs.setdefault(a, []).append(((sp_entry - STACK_FRAME[fn] + off) & 0xFFFFFFFF, 4))
+    if not os.environ.get('RR_NO_CALLWIDE') and 'enter' not in s:
+        # call_wide: each call's 64-bit argument registers log their upper halves too, and each indirect call the bytes
+        # stored for it in the outgoing argument area.
+        wregs_, wstack_, wframe_ = call_wide(image, fn)
+        calls_, vt_ = dict(s['calls']), tuple(s['vt'])
+        for to, rs in wregs_.items():
+            if to == 'indirect' and s.get('vt_seq') or to != 'indirect' and to not in calls_:
+                continue
+            cs = vt_ if to == 'indirect' else calls_[to]
+            lg = tuple(cs[0]) if isinstance(cs[0], tuple) else tuple(range(3, 3 + cs[0]))
+            add = tuple(8 + r for r in sorted(rs) if r in lg and 8 + r not in lg)
+            if add and to == 'indirect':
+                vt_ = (lg + add,) + vt_[1:]
+            elif add:
+                calls_[to] = (lg + add,) + tuple(cs[1:])
+            if add:
+                for a in ([a for a in FAKE_FNS if a not in calls_] if to == 'indirect' else [to]):
+                    _WIDE_LOG.setdefault(fn, {})[a] = lg + add
+        s = dict(s, calls=calls_, vt=vt_)
+        for x in sorted(wstack_):
+            for a in FAKE_FNS:
+                if a not in s['calls'] and a != fn:
+                    on = show_abs.setdefault(a, [])
+                    at = (sp_entry - wframe_ + x) & 0xFFFFFFFF
+                    if on and on[-1][0] + on[-1][1] == at:
+                        on[-1] = (on[-1][0], on[-1][1] + 1)
+                    else:
+                        on.append((at, 1))
     # writes_sp: {callee: [(delta from the entry r1, [words or tree nodes])]}: a word in the callee's caller's frame written by every
     # such call; a dict node is a fresh block planted as tree nodes are (a result a probe hands back through a frame slot).
     def _sp_word(w):
@@ -1446,21 +2194,86 @@ def run(g, image, fn, sp_entry, rng):
 
     seq = list(s.get('vt_seq', ()))
     vt3 = (tuple(s['vt']) + (0,))[:3]
+    # Checker audit 2 M8: the registers each indirect call site of the function sets (call_sites) are logged with that
+    # call too, past the spec's vt / vt_seq (a log of an upper half keeps the spec's: wide_plain reads it by place);
+    # what each indirect call logged goes to ours as its V line.
+    ind_ = call_sites(image, fn)[0] if 'enter' not in s else {}
+    vseq_out = []
+    # Checker audit 2 M7: the words the function loads through an entry argument or a constant address (arg_loads,
+    # global_loads). At most one scripted answer a case (each with a chance of 1 in 10, from a generator of its own)
+    # gives one of them a fresh seeded word after its other writes, on both sides (ours by a WK line), so a port that
+    # keeps a value across a call that the exe reads again after it (or the other way round) is seen. Words a spec keeps
+    # (keep_words / keep_for) are left alone; a spec with queries gets none (their calls are not counted alike). A word
+    # the spec gives values (a list, or a kind such as 'n') takes another of its own values (Case.m7_bytes).
+    dist_ = []
+    if PPC and 'enter' not in s and not s.get('queries'):
+        dist_ = [((args[i_] + o_) & 0xFFFFFFFF, n_) for i_, o_, n_ in arg_loads(image, fn) if i_ < len(args) and args[i_]]
+        dist_ = [(a_, n_) for a_, n_ in dist_ + list(global_loads(image, fn))
+                 if 0x10000 <= a_ < 0xFFFF0000 - 8 and not 0x70000000 <= a_ < 0x70400000 and not IMAGE_BASE <= a_ < 0x82A90000]
+    gr3_ = random.Random(hash(rng.getstate()[1]) + 2)
+    wk_ = []
+    # Checker audit 2 H4: the memory written by the time of each answered call is compared, not only at the end (a
+    # port that left out `obj->busy = 1` before a call and the clear after it matched). Each call's log has a hash of
+    # every non-stack byte changed since the case began (call_mem_hash), on both sides; text_out / dead / skip_mem /
+    # skip_answers bytes are left out and float words (the 'f' globals and fields, float_mem / float_out,
+    # answer_floats at any answer) hash a NaN as one NaN, as the end compare takes them. Not for the specs whose end
+    # compare allows more (CALL_MEM_OFF), nor on tu8guest.
+    cmx_, cm_, cmc_ = None, [], {}
+    if PPC and not set(s) & CALL_MEM_OFF and not (s.get('answer_floats') and s.get('answer_self')):
+        xr_ = [(args[i], 0x400) for i in s.get('text_out', ()) if args[i]] + [(args[i], n) for i, n in s.get('dead', ()) if args[i]]
+        xr_ += [(((args[x[0]] + x[1]) & 0xFFFFFFFF) if isinstance(x, tuple) else x, 4) for x in s.get('skip_mem', ())
+                if not isinstance(x, tuple) or args[x[0]]]
+        for a_, offs_ in s.get('skip_answers', {}).items():
+            xr_ += [((b_ + o_) & 0xFFFFFFFF, 4) for b_ in list(each_all.get(a_, ())) + ([fixed[a_]] if a_ in fixed else []) for o_ in offs_]
+        fw_ = {w_ & ~3 for w_ in c.floats}
+        for a_, n_ in s.get('float_mem', ()):
+            fw_.update(range(a_ & ~3, a_ + n_, 4))
+        for i_, o_, n_ in s.get('float_out', ()):
+            fw_.update(range((args[i_] + o_) & ~3 & 0xFFFFFFFF, (args[i_] + o_ + n_) & 0xFFFFFFFF, 4))
+        if s.get('answer_floats'):
+            ws_ = ({x_[0] for x_ in answers} | set(fixed.values()) | {w_ for q_ in each_all.values() for w_ in q_}
+                   | set(s.get('dflts', {}).values()) | {s.get('dflt', 0)} | {x_[2] for x_ in aif_.values()})
+            for on_ in s['answer_floats'].values():
+                for w_ in ws_:
+                    for o_, n_ in on_:
+                        fw_.update(range((w_ + o_) & ~3 & 0xFFFFFFFF, (w_ + o_ + n_) & 0xFFFFFFFF, 4))
+        xm_ = {}
+        for a_, n_ in xr_:
+            for x_ in range(a_, a_ + n_):
+                xm_.setdefault((x_ >> 12) & 0xFFFFF, bytearray(4096))[x_ & 0xFFF] = 1
+        fp_ = {}
+        for w_ in fw_:
+            fp_.setdefault(w_ >> 12, []).append(w_ & 0xFFF)
+        cmx_ = (xm_, fp_)
 
     def hook_for(addr, ni, nf, nv=0):
         def fn(regs):
+            if cmx_ is not None:
+                cm_.append(f'{addr:x}:{call_mem_hash(g, cmx_, cmc_):08x}')
+            dk_ = False
             if addr in FAKE_FNS and addr not in s['calls']:
                 k = len([l for l in log if int(l.split('(')[0], 16) in FAKE_FNS])
                 ni_, nf_, nv_ = (tuple(seq[k]) + (0,))[:3] if k < len(seq) else vt3
+                site_ = ind_.get((regs.lr - 4) & 0xFFFFFFFF)
+                if site_:
+                    lg_ = tuple(ni_) if isinstance(ni_, tuple) else tuple(range(3, 3 + ni_))
+                    if all(r_ < 11 for r_ in lg_):
+                        ni_ = lg_ + tuple(r_ for r_ in range(3, site_[0] + 1) if r_ not in lg_)
+                    nf_ = max(nf_, site_[1])
             else:
                 ni_, nf_, nv_ = ni, nf, nv
+            if addr in FAKE_FNS:
+                vseq_out.append((ni_, nf_, nv_))
             # calls_when: {callee: [(register, value, registers, floats)]}: what this call compares when a register has that value
             # (a varargs callee whose arguments differ by format).
             for rg, val, ni2, nf2 in s.get('calls_when', {}).get(addr, ()):
                 if arg_word(g, regs, rg) == val:
                     ni_, nf_ = ni2, nf2
             vals = [arg_word(g, regs, i) for i in (ni_ if isinstance(ni_, tuple) else range(3, 3 + ni_))]
-            fs = [f32bits(regs.fpr[1 + i]) for i in range(nf_)]
+            # call_doubles (checker audit 4 L8): those float arguments whole, as `D<double bits>`; the rest as singles.
+            cd_ = s.get('call_doubles', {}).get(addr, ())
+            fs = ['D' + struct.pack('>d', regs.fpr[1 + i]).hex() if i in cd_ else f'{f32bits(regs.fpr[1 + i]):x}'
+                  for i in range(nf_)]
             # A third count: the vector registers v1.. the call is given, every lane.
             vs = ''.join('{' + ','.join(f'{regs.vr[1 + j][VR_LANE[i]] & 0xFFFFFFFF:x}' for i in range(4)) + '}'
                          for j in range(nv_))
@@ -1495,7 +2308,7 @@ def run(g, image, fn, sp_entry, rng):
                     vs += '<?>'
             for at, nb in show_abs.get(addr, ()):
                 vs += '<' + g.read(at, nb).hex() + '>'
-            log.append(f"{addr:x}({','.join(f'{v:x}' for v in vals)})[{','.join(f'{v:x}' for v in fs)}]{vs}")
+            log.append(f"{addr:x}({','.join(f'{v:x}' for v in vals)})[{','.join(fs)}]{vs}")
             CALLCOUNT[addr] = CALLCOUNT.get(addr, 0) + 1
             if addr in s.get('bump_on', {}):
                 g_ = s['bump_on'][addr]
@@ -1510,6 +2323,7 @@ def run(g, image, fn, sp_entry, rng):
             else:
                 # dflts: {callee: answer} once the scripted answers are used up (a walk that ends on -1, say).
                 w, writes, rand = queue.pop(0) if queue else (s.get('dflts', {}).get(addr, s.get('dflt', 0)), [], [])
+                dk_ = True
                 if addr not in s.get('no_writes_for', {}):
                     kept = keep | keep_for.get(addr, set())
                     writes = writes + [r for r in rand if r[0] >= len(vals) or (vals[r[0]] + r[1]) & 0xFFFFFFFF not in kept]
@@ -1577,6 +2391,17 @@ def run(g, image, fn, sp_entry, rng):
             for e_ in writes_rise.get(addr, ()):
                 g.write(e_[0], struct.pack('>I', e_[1]))
                 e_[1] = (e_[1] + e_[2]) & 0xFFFFFFFF
+            # The M7 disturbance (see dist_ above): the last write of the call, as ours makes it.
+            if dk_ and dist_ and not wk_ and gr3_.random() < 0.1:
+                at_, n_ = dist_[gr3_.randrange(len(dist_))]
+                kept_ = keep | keep_for.get(addr, set())
+                if not any(x_ in kept_ or x_ & ~3 in kept_ for x_ in range(at_, at_ + n_)):
+                    b_ = c.m7_bytes(gr3_, at_, n_)
+                    try:
+                        g.write(at_, b_)
+                        wk_.append((len(log) - 1, at_, b_, c.m7_redrawn))
+                    except GuestError:
+                        pass
             # noreturn: {callees} that never come back (a thread's exit): the run ends there.
             if addr in s.get('noreturn', ()):
                 g.set('LR', RETURN)
@@ -1622,6 +2447,21 @@ def run(g, image, fn, sp_entry, rng):
     for f_ in s.get('sc_also', ()):
         _special.update(store_conditionals(f_))
     _saved_lr = []
+    # sc_race (opt-in): another thread's hand in an lwarx / stwcx. or ldarx / stdcx. pair, for the retries a single
+    # thread never takes. Each case draws one of three: none; the word changed under the first lwarx / ldarx (another
+    # thread's 32- / 64-bit write, made just before it loads); or the first store-conditional failing (nothing stored,
+    # CR0 EQ clear). A race that was made is logged (`SC kind value`) and ours replays it at its first
+    # `Device::store_word_if` / `store_dword_if`. The lwarx are hooked (a plain 32-bit load, as ppcrun does it) only
+    # with the key; without it no draw is taken from the case's rng and nothing changes. The other thread's word is
+    # random, or the build's `c.race_word` when it laid one out (a pointer the function goes on to use: another
+    # thread's published object).
+    _race = None
+    if s.get('sc_race'):
+        _k = rng.randrange(3)
+        _w = rng.getrandbits(64)
+        _race = [_k, getattr(c, 'race_word', _w), False] if _k else None
+        for f_ in (fn, *s.get('sc_also', ())):
+            _special.update(reserve_loads(f_))
     for a in sorted(set(_special) | {x + 4 for x in _special}):
         def sc(regs, a=a, w=_special.get(a)):
             if a in COV_BLOCKS.get(fn, ()):
@@ -1632,6 +2472,28 @@ def run(g, image, fn, sp_entry, rng):
                 return False
             xo, rs, ra, rb = (w >> 1) & 0x3FF, (w >> 21) & 31, (w >> 16) & 31, (w >> 11) & 31
             ea = ((regs.gpr[ra] if ra else 0) + regs.gpr[rb]) & 0xFFFFFFFF
+            if _race and not _race[2] and _race[0] == 1 and xo == 84:
+                # Another thread's write lands before the ldarx: a word other than the one held.
+                held_ = struct.unpack('>Q', g.read(ea, 8))[0]
+                if _race[1] == held_:
+                    _race[1] ^= 1 << 32
+                g.write(ea, struct.pack('>Q', _race[1]))
+                _race[2] = True
+            if _race and not _race[2] and _race[0] == 1 and xo == 20:
+                # The same before an lwarx: a 32-bit word other than the one held.
+                held_ = struct.unpack('>I', g.read(ea, 4))[0]
+                _race[1] &= 0xFFFFFFFF
+                if _race[1] == held_:
+                    _race[1] ^= 1
+                g.write(ea, struct.pack('>I', _race[1]))
+                _race[2] = True
+            if _race and not _race[2] and _race[0] == 2 and xo in (150, 214):
+                # The reservation lost: nothing stored, CR0 EQ clear, and the instruction skipped.
+                _race[2] = True
+                g.set('cr0', 0)
+                _saved_lr[:] = [g.get('LR')]
+                g.set('LR', a + 4)
+                return True
             if xo == 150:
                 g.write(ea, struct.pack('>I', regs.gpr[rs] & 0xFFFFFFFF))
                 g.set('cr0', 2)
@@ -1640,6 +2502,8 @@ def run(g, image, fn, sp_entry, rng):
                 g.set('cr0', 2)
             elif xo == 84:
                 regs.gpr[rs] = struct.unpack('>Q', g.read(ea, 8))[0]
+            elif xo == 20:
+                regs.gpr[rs] = struct.unpack('>I', g.read(ea, 4))[0]
             elif xo == 83:
                 regs.gpr[rs] = 0
             _saved_lr[:] = [g.get('LR')]
@@ -1688,6 +2552,36 @@ def run(g, image, fn, sp_entry, rng):
     if s.get('est_sites') and EST[0]:
         import estkey
         estkey.guest_hooks(g, s['est_sites'], EST[0], s.get('est_decisions', ()), EST[1])
+    if not os.environ.get('RR_NO_GSEED'):
+        # Globals the function stores to: half the cases give each run non-zero bytes first (global_stores). From
+        # their own generator, made from the case's state, so the case's other draws stay as they were.
+        gs_ = global_stores(image, fn)
+        if gs_:
+            gr_ = random.Random(hash(rng.getstate()[1]))
+            for at_, n_ in gs_:
+                if gr_.random() < 0.5:
+                    continue
+                for x_ in range(at_, at_ + n_):
+                    if x_ not in c.mem:
+                        c.put(x_, bytes([gr_.randrange(1, 256)]))
+        # Globals the function loads (global_loads; checker audit 2 M6: they stayed at their image value, so a port
+        # reading the wrong one, or none, matched): a quarter of the cases give each word the case left unseeded a
+        # seeded word (pointers into the blocks among them), from a generator of their own.
+        gl_ = global_loads(image, fn)
+        gr2_ = random.Random(hash(rng.getstate()[1]) + 1)
+        if gl_ and gr2_.random() < 0.25:
+            c.rng, rs_ = gr2_, c.rng
+            try:
+                for w_ in sorted({w_ for at_, n_ in gl_ for w_ in range(at_ & ~3, at_ + n_, 4)}):
+                    b_ = c.word_bytes(1)
+                    if not any(w_ + j_ in c.mem for j_ in range(4)):
+                        c.put(w_, b_)
+                    else:
+                        for j_ in range(4):
+                            if w_ + j_ not in c.mem:
+                                c.put(w_ + j_, b_[j_:j_ + 1])
+            finally:
+                c.rng = rs_
     regs = Regs()
     for i, v in enumerate(args):
         # From the ninth on, an argument is the upper half of r3..r10 (a value passed by value in 64 bits).
@@ -1743,6 +2637,8 @@ def run(g, image, fn, sp_entry, rng):
         return None
     g.deadline = None
     g.track_writes(False)
+    if cmx_ is not None:
+        c.floats.callmem = ' '.join(cm_)
     if g.fill is not None:
         # A snapshot case: the pages the exe took from the snapshot, as they were before it ran, seeded for ours too.
         import snapseed
@@ -1787,14 +2683,49 @@ def run(g, image, fn, sp_entry, rng):
                     g.write(x, bytes([image[x - IMAGE_BASE] if 0 <= x - IMAGE_BASE < len(image) else 0]))
                 except GuestError:
                     pass
+    # Checker audit 4 L9: a pointer into the caller's frame among the arguments (r3.., or a seeded stack argument word
+    # at the entry r1 + 0x54 ..): the stack from it up is compared too (stack_out). The stack starts each case as zeros
+    # and the seeded bytes on both sides.
+    so_ = stack_out(list(args[:8]) + [int.from_bytes(bytes(c.mem.get(sp_entry + o_ + j_, 0) for j_ in range(4)), 'big')
+                                      for o_ in range(0x54, 0xB4, 4)], sp_entry)
+    if so_ is not None:
+        for a_, data_ in g.writes(include_stack=True):
+            for i_, b_ in enumerate(data_):
+                x_ = (a_ + i_) & 0xFFFFFFFF
+                if so_ <= x_ < STACK_HI and b_ != c.mem.get(x_, 0):
+                    changed[x_] = b_
+    if so_ is not None or not (os.environ.get('RR_NO_STACKSHOW') and os.environ.get('RR_NO_CALLWIDE')):
+        # The exe's stack cleared for the next case, as ours starts each case with a fresh one (stack_ptr_args, call_wide).
+        for a_, data_ in g.writes(include_stack=True):
+            if 0x70000000 <= a_ < 0x70400000:
+                g.write(a_, bytes(len(data_)))
     c.unseed(image)
     ret = s['ret']
-    res = (f'{regs.gpr[3] & 0xFFFFFFFF:x}' if ret == 'r3' else f'{f32bits(regs.fpr[1]):x}' if ret == 'f1' else '-')
+    # f1 is a double register and ours gives an f32: an exe result a single can't hold exactly (a function returning a
+    # double) is logged as its double bits, which ours never matches (checker audit M5, fail closed; r3's upper half
+    # and v1 are not compared yet).
+    f1_ = regs.fpr[1]
+    res = (f'{regs.gpr[3] & 0xFFFFFFFF:x}' if ret == 'r3' else
+           f'{regs.gpr[3] & 0xFFFFFFFFFFFFFFFF:x}' if ret == 'r3:64' else
+           struct.pack('>d', f1_).hex() if ret == 'f1:d' else
+           ','.join(f'{regs.vr[1][VR_LANE[i]] & 0xFFFFFFFF:x}' for i in range(4)) if ret == 'v1' else
+           f'{f32bits(f1_):x}' if ret == 'f1' and (f1_ != f1_ or abs(f1_) == math.inf or
+                                                   abs(f1_) <= 3.4028234663852886e38 and bitsf32(f32bits(f1_)) == f1_) else
+           'double:' + struct.pack('>d', f1_).hex() if ret == 'f1' else '-')
+    dbl_ = s.get('doubles', ())
     c.lines.append(f'x {fn:x} {sp_entry:x} {len(log)} ' + ' '.join(f'{v:x}' for v in args + v1) + ' ; ' +
-                   ' '.join(f'{f32bits(v):x}' for v in floats))
+                   ' '.join(f'{f32sat(v) if i in dbl_ else f32bits(v):x}' for i, v in enumerate(floats)))
+    if dbl_:
+        # checker audit 4 L8: the 'd' arguments' 64 bits (the x line holds them rounded to a single)
+        c.lines.append('XD ' + ' '.join(f'{i}:{struct.pack(">d", floats[i]).hex()}' for i in dbl_))
+    if so_ is not None:
+        c.lines.append(f'SO {so_:x}')                    # checker audit 4 L9: ours compares the stack from here up too
     c.lines.append('t ' + ' '.join(f'{a:x}:{shown(cs[0])}:{cs[1]}' + (f':{cs[2]}' if len(cs) > 2 else '')
                                    for a, cs in s['calls'].items()) +
                    ' ' + ' '.join(f'{a:x}:{shown(vt3[0])}:{vt3[1]}:{vt3[2]}' for a in FAKE_FNS if a not in s['calls']))
+    if _race and _race[2]:
+        # sc_race: the race the exe was given, for ours to replay.
+        c.lines.append(f"SC {_race[0]} {_race[1] if _race[0] == 1 else 0:x}")
     if 'timebase' in s:
         # The exe reads the time base (mftb), which the check does not control: ours gets what it stored.
         c.lines.append(f"T {tb:x}")
@@ -1827,8 +2758,16 @@ def run(g, image, fn, sp_entry, rng):
     for a, on in writes_rise0.items():
         for at, v, st in on:
             c.lines.append(f'WR {a:x} {at:x} {v & 0xFFFFFFFF:x} {st & 0xFFFFFFFF:x}')
-    if seq:
+    if ind_ and vseq_out:
+        c.lines.append('V ' + ' '.join(f'{shown(e[0])}:{e[1]}:{e[2]}' for e in vseq_out))
+    elif seq:
         c.lines.append('V ' + ' '.join(f'{e[0]}:{e[1]}' + (f':{e[2]}' if len(e) > 2 else '') for e in seq))
+    for k_, at_, b_, v_ in wk_:
+        # A trailing ` v`: the word took one of its spec values (Case.m7_bytes); ours reads the first three fields only.
+        c.lines.append(f'WK {k_:x} {at_:x} {b_.hex()}' + (' v' if v_ else ''))
+    if cmx_ is not None:
+        c.lines.append('XM ' + ' '.join(f'{a_:x}:{n_:x}' for a_, n_ in xr_))
+        c.lines.append('XF ' + ' '.join(f'{p_ << 12 | o_:x}' for p_, os_ in sorted(fp_.items()) for o_ in sorted(os_)))
     for a, on in s.get('writes_on', {}).items():
         for e in (on if isinstance(on, list) else [on]):
             # (argument, offset) writes the answer there; (argument, offset, word) that word.
@@ -2042,9 +2981,11 @@ def close(exe, ours, init, image, ulp, tol=None):
             if x == y:
                 continue
             (nx, fx), (ny, fy) = x.split('[', 1), y.split('[', 1)
-            # The floats, then any vector registers' lanes ({...} each), compared word by word alike.
-            mem_words = lambda m: ',' + ','.join(m.group(1)[i:i + 8] for i in range(0, len(m.group(1)), 8)) + ','
-            fx, fy = (re.sub(r'[\]{}]', ',', re.sub(r'<([0-9a-f?]*)>', mem_words, s)).split(',') for s in (fx, fy))
+            # The floats, then any vector registers' lanes ({...} each), compared word by word alike; the shown
+            # bytes (<...>) exactly (they hold integers too: checker audit M3).
+            if re.findall(r'<[0-9a-f?]*>', fx) != re.findall(r'<[0-9a-f?]*>', fy):
+                return False
+            fx, fy = (re.sub(r'[\]{}]', ',', re.sub(r'<[0-9a-f?]*>', '', s)).split(',') for s in (fx, fy))
             fx, fy = [w for w in fx if w], [w for w in fy if w]
             if nx != ny or len(fx) != len(fy) or '?' in x or '?' in y:
                 return False
@@ -2069,7 +3010,8 @@ def close(exe, ours, init, image, ulp, tol=None):
 def nan_equal(exe, ours, init, image, floats, ret):
     """Whether two results differ only where both are NaN (any payload or sign, bredclan 2026-11-13: "small edge cases
     that don't change the game in any way are fine"): an f1 result, a call's float arguments (its [...] list and vector
-    lanes), and memory words that hold floats (`floats`). Everything else, -0.0 included, must match bit for bit."""
+    lanes), and memory words that hold floats (`floats`; there the exe's must be a quiet NaN, float_nans_agree). Everything
+    else, -0.0 included, must match bit for bit."""
     nan = lambda x: x & 0x7F800000 == 0x7F800000 and x & 0x7FFFFF
     hexw = lambda t: int(t, 16) if re.fullmatch('[0-9a-f]{1,8}', t) else None
     e, o = exe.split(' | '), ours.split(' | ')
@@ -2089,8 +3031,11 @@ def nan_equal(exe, ours, init, image, floats, ret):
             if '[' not in x or '[' not in y or '?' in x or '?' in y:
                 return False
             (nx, fx), (ny, fy) = x.split('[', 1), y.split('[', 1)
-            mem_words = lambda m: ',' + ','.join(m.group(1)[i:i + 8] for i in range(0, len(m.group(1)), 8)) + ','
-            fx, fy = (re.sub(r'[\]{}]', ',', re.sub(r'<([0-9a-f?]*)>', mem_words, t)).split(',') for t in (fx, fy))
+            # The shown bytes (<...>) match exactly: they hold integers too, and many integers look like NaN bits
+            # (-1 and -2 both did: checker audit M3). Only the float list and vector lanes may differ in NaNs.
+            if re.findall(r'<[0-9a-f?]*>', fx) != re.findall(r'<[0-9a-f?]*>', fy):
+                return False
+            fx, fy = (re.sub(r'[\]{}]', ',', re.sub(r'<[0-9a-f?]*>', '', t)).split(',') for t in (fx, fy))
             fx, fy = [w for w in fx if w], [w for w in fy if w]
             if nx != ny or len(fx) != len(fy):
                 return False
@@ -2111,9 +3056,16 @@ def nan_equal(exe, ours, init, image, floats, ret):
             return False
         a = int.from_bytes(bytes(byte(me, w + i) for i in range(4)), 'big')
         b = int.from_bytes(bytes(byte(mo, w + i) for i in range(4)), 'big')
-        if a != b and not (nan(a) and nan(b)):
+        if a != b and not float_nans_agree(a, b):
             return False
     return True
+
+
+def float_nans_agree(exe, ours):
+    """Checker audit 3 L3: two different memory words marked as floats agree only when the exe's is a NaN the float
+    unit can give (quiet bit set: an op's made NaN or a NaN operand it passed on) and ours is a NaN too. A signalling
+    NaN pattern there is an integer or a copied word (-4,194,305 .. -8,388,607 and their positive twins): bit for bit."""
+    return exe & 0x7FC00000 == 0x7FC00000 and ours & 0x7F800000 == 0x7F800000 and bool(ours & 0x7FFFFF)
 
 
 # tol_out / tol_mem: the largest error a run's tolerated words had, and the largest tolerance used.
@@ -2253,7 +3205,10 @@ def ulp_scoped(exe, ours, init, image, floats, callees, n, rel=None, flush=False
         if a == b or (nan(a) and nan(b)):
             return True
         tol = scaled_tol if tol is None else tol
-        if tol is None or nan(a) or nan(b):
+        # A tolerance only between two floats: a word with a zero exponent field that isn't 0.0 is an integer (a
+        # count of 3 against 7 is two tiny denormals, both under any float tolerance: checker audit M8).
+        flt = lambda x: x & 0x7F800000 or not x & 0x7FFFFFFF
+        if tol is None or nan(a) or nan(b) or not (flt(a) and flt(b)):
             return False
         fa, fb = f32(a), f32(b)
         if not (math.isfinite(fa) and math.isfinite(fb)):
@@ -2327,7 +3282,9 @@ def ulp_scoped(exe, ours, init, image, floats, callees, n, rel=None, flush=False
             if scaled_call:
                 # Every float word the call logs (its show_mem bytes as words, its float arguments) within the scaled
                 # tolerance; the call itself and its integer arguments match exactly (checked above).
-                words_ = lambda m: ',' + ','.join(m.group(1)[i:i + 8] for i in range(0, len(m.group(1)), 8)) + ','
+                # (Shown words marked 's': they hold integers too, so two NaN-looking ones don't agree: checker
+                # audit M3 / M8.)
+                words_ = lambda m: ',' + ','.join('s' + m.group(1)[i:i + 8] for i in range(0, len(m.group(1)), 8)) + ','
                 wx, wy = (re.sub(r'[\]{}]', ',', re.sub(r'<([0-9a-f?]*)>', words_, t)).split(',') for t in (fx, fy))
                 wx, wy = [w for w in wx if w], [w for w in wy if w]
                 if len(wx) != len(wy):
@@ -2335,8 +3292,9 @@ def ulp_scoped(exe, ours, init, image, floats, callees, n, rel=None, flush=False
                 for a, b in zip(wx, wy):
                     if a == b:
                         continue
-                    ha, hb = hexw(a), hexw(b)
-                    if ha is None or hb is None or not near_scaled(ha, hb):
+                    ha, hb = hexw(a.lstrip('s')), hexw(b.lstrip('s'))
+                    if (ha is None or hb is None or a[0] != b[0] or (a[0] == 's' and nan(ha) and nan(hb))
+                            or not near_scaled(ha, hb)):
                         return False, 0
                 continue
             sx, sy = fx.split(']', 1)[1:], fy.split(']', 1)[1:]
@@ -2463,11 +3421,110 @@ def ulp_scoped(exe, ours, init, image, floats, callees, n, rel=None, flush=False
         elif w in place_of:
             if not near_scaled(a, b, place_tol(*place_of[w])):
                 return False, 0
-        elif not (w in floats and nan(a) and nan(b)):
+        elif not (w in floats and float_nans_agree(a, b)):
             if words and os.environ.get('RR_WORDS_WHY'):
                 print(f'    unkeyed word differs: {w:08x} exe {a:08x} ours {b:08x}')
             return False, 0
     return True, (worst, rel_worst, rel_at, scaled_worst)
+
+
+def case_count(s, n):
+    """The cases a function runs: RR_CASES (n), or the spec's own count. A count below n (checker audit M9: 1,316 specs
+    ran 100 cases or fewer) holds only with cases_why='...', the reason in words: the time a case takes (measured), or
+    an input space too small for more cases to be new ones (say how small)."""
+    c = s.get('cases', n)
+    return c if c >= n or s.get('cases_why') else n
+
+
+# What a call hands over beyond its logged low words (board row Z4a, the mutation pilot): 0x825C9E28's indirect call
+# takes a 64-bit r6 (ld r6, 0x70(r1)), r7 built as r11 << 32, and two bytes in its frame's outgoing argument area
+# (stb r31, 0x67(r1)): none was compared, so mutants of all three lived. call_wide() finds, in one straight pass over
+# the code (its size from functions.csv), (1) the argument registers whose last write before a call is a 64-bit one
+# (ld, ldx, rldicr / rldic / rldimi, rldicl keeping upper bits, sld / srd / srad / sradi, mulld / mulhd / divd, or a
+# copy of one), and (2) for an indirect call (whose callee stack_args.txt cannot name), the bytes the function stores
+# in its outgoing argument area before it: r1 + 0x50 up to the first frame slot it reads or points at. Each such call
+# then also logs (1) those registers' upper halves (registers 11..18, as WIDE_ARGS does: a port passes them as
+# args[8..16]) when its log shows the register, and (2) those bytes, as stack_args.txt's do (RR_NO_CALLWIDE=1: not).
+# The exe's stack is cleared after each case (ours starts each case with a fresh one), so a byte not yet stored reads
+# 0 on both sides. An upper half that is only its low word extended (0, or ffffffff over a negative low word) is not
+# compared when ours passes none (wide_plain): a callee reading 32 bits cannot see it; one carrying data still is.
+_CALLWIDE = {}
+_WIDE_LOG = {}   # {fn: {callee: the registers its calls log, upper halves included}}, for wide_plain
+
+
+def wide_plain(wide):
+    """ok for trim_stale: ours (a port taking 32-bit arguments) passed no upper halves, and every one the exe's call
+    has is only its low word extended (0, or ffffffff over a negative low word): nothing a 32-bit callee could see."""
+    def ok(a, vals, n):
+        rs = wide.get(a, ())
+        if len(rs) != len(vals) or n >= len(vals):
+            return False
+        for i in range(n, len(vals)):
+            if rs[i] < 11 or rs[i] - 8 not in rs[:n]:
+                return False
+            u, lo = int(vals[i], 16), int(vals[rs.index(rs[i] - 8)], 16)
+            if not (u == 0 or u == 0xFFFFFFFF and lo >> 31):
+                return False
+        return True
+    return ok
+
+
+def call_wide(image, fn):
+    """({callee or 'indirect': {argument register whose upper half is set}}, {r1 offset of a byte stored for an
+    indirect call}, frame size)."""
+    if fn in _CALLWIDE:
+        return _CALLWIDE[fn]
+    edge_values(image, fn)   # loads _SIZES
+    word = lambda a: struct.unpack_from('>I', image, a - IMAGE_BASE)[0] if 0 <= a - IMAGE_BASE < len(image) - 3 else 0
+    frame, wide, regs, pending, stack, read = 0, set(), {}, set(), set(), set()
+    for a in range(fn, fn + _SIZES.get(fn, 0), 4):
+        w = word(a)
+        op, d, ra = w >> 26, (w >> 21) & 31, (w >> 16) & 31
+        simm = (w & 0xFFFF) - ((w & 0x8000) << 1)
+        xo = (w >> 1) & 0x3FF
+        if op == 37 and d == 1 and ra == 1 and not frame:
+            frame = -simm
+            continue
+        if op == 18 and w & 3 == 1 or op == 19 and xo == 528 and w & 1:   # bl / bctrl
+            to = (a + (w & 0x3FFFFFC) - ((w & 0x2000000) << 1)) & 0xFFFFFFFF if op == 18 else 'indirect'
+            regs.setdefault(to, set()).update(r for r in range(3, 11) if r in wide)
+            if to == 'indirect':
+                stack |= pending
+            pending = set()
+            wide -= {0, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12}
+            continue
+        if not frame:
+            continue
+        st = {36: 4, 38: 1, 44: 2, 52: 4, 54: 8}.get(op) or (8 if op == 62 and w & 3 == 0 else 0)
+        if st:                                           # a store: r1-relative ones may be outgoing arguments
+            if ra == 1 and simm >= 0x50:
+                pending.update(range(simm & ~3 if op == 62 else simm, (simm & ~3 if op == 62 else simm) + st))
+            continue
+        ld = op in (32, 34, 40, 42, 48, 50) or op == 58 and w & 3 != 1
+        if (ld or op == 14) and ra == 1 and simm >= 0x50:   # a frame slot read, or pointed at: a local
+            read.add(simm & ~3 if op == 58 else simm)
+        if op == 58 and w & 3 in (0, 1) or op == 31 and xo in (21, 53, 27, 539, 794, 233, 73, 9, 489, 457) or \
+                op == 31 and (w >> 2) & 0x1FF == 413 or op == 30 and not ((w >> 2) & 7 == 0 and ((w >> 6) & 31 | (w & 32)) >= 32):
+            # 64-bit results: ld / ldu, ldx / ldux, sld srd srad, mulld mulhd mulhdu divd divdu, sradi, and rld*
+            # (but rldicl with a mask begin of 32 or more, which zero-extends).
+            wide.add(ra if op in (30, 31) and xo not in (21, 53, 233, 73, 9, 489, 457) else d)
+            if op == 58 and w & 3 == 1:
+                wide.discard(ra)
+            continue
+        if op == 31 and xo == 444 and d == (w >> 11) & 31:   # mr
+            (wide.add if d in wide else wide.discard)(ra)
+        elif op in (4, 10, 11, 16, 19, 48, 50, 59, 63) or op == 31 and xo in (
+                151, 215, 407, 149, 663, 727, 983, 231, 0, 32, 467, 144):
+            pass                                         # writes no GPR
+        elif op in (32, 34, 40, 42) or op == 58:
+            wide.discard(d)
+        else:
+            wide.discard(d)
+            wide.discard(ra)
+    lim = min(read | {frame})
+    out = ({to: r for to, r in regs.items() if r}, {x for x in stack if x < lim}, frame)
+    _CALLWIDE[fn] = out
+    return out
 
 
 def shown(ni):
@@ -2487,8 +3544,186 @@ def runs(changed):
     return ' '.join(f'{a:x}={bytes(b).hex()}' for a, b in out)
 
 
+def seed_list():
+    """The seeds a run takes: RR_SEEDS (11-26 or 11,12,...), else RR_SEED (1)."""
+    s = os.environ.get('RR_SEEDS')
+    return ([x for r in s.split(',') for x in range(int(r.split('-')[0]), int(r.split('-')[-1]) + 1)]
+            if s else [int(os.environ.get('RR_SEED', 1))])
+
+
+def spec_hash(fn):
+    """Checker audit 2 item 13: the row's spec as data (_stable), objects' addresses left out, as 12 hex digits.
+    Checker audit 5 M12: a spec _stable sees only in part is hashed whole by proved.stable instead (the hash --changed
+    uses): data past 6 levels, a spec helper's helpers' globals, a name only nested code reads, a partial's function,
+    an object's fields, keyword defaults. Any change to code the spec runs then moves its hash; the specs _stable sees
+    whole (17,881 of 18,972 on main fe515fd3b) keep the hash their proof lines carry."""
+    import hashlib
+    cut = []
+    h = repr(_stable(SPECS[fn], 0, cut))
+    if any(_cut_fn(*c) if isinstance(c, tuple) else True for c in cut):
+        import proved
+        h = 'whole ' + repr(proved.stable(SPECS[fn]))
+    return hashlib.sha256(re.sub(r' at 0x[0-9a-fA-F]+', '', h).encode()).hexdigest()[:12]
+
+
+def _cut_fn(x, depth):
+    """True when proved.stable follows globals of function x that _stable did not (x at depth: see _stable)."""
+    import proved
+    g = getattr(x, '__globals__', {})
+    seen = {n for n in proved._names(x.__code__) if n in g and n not in proved._WHERE and not isinstance(g[n], type(os))}
+    return bool(getattr(x, '__kwdefaults__', None)) or bool(seen - set(x.__code__.co_names) if depth < 2 else seen and proved._spec_code(x.__code__))
+
+
+# Checker audit 5 M7: the RR_ settings a run that writes proof lines may have: the gate's (RR_TOPUP=10, its seeds and
+# cases, runners and cache), the ones that only say how it runs or what else it prints, and RR_STRICT / RR_EXACT /
+# RR_NANSTRICT (stricter only). Any other one set (an RR_NO_* switch, RR_NANEQ, a replay, RR_MAX_INSNS, RR_CASE_SECS,
+# RR_CHUNK, RR_SNAPS, ...) changes what is drawn or compared, and the run writes none; so does one without RR_TOPUP=10
+# (without it a pass may compare as few as half its cases: the rest dropped).
+PROOF_ENV = frozenset(('RR_PROVED', 'RR_CASES', 'RR_SEED', 'RR_SEEDS', 'RR_TOPUP', 'RR_RUNNER', 'RR_RUNNER_NM', 'RR_CACHE',
+                       'RR_CACHE_GB', 'RR_NOCACHE', 'RR_JOBS', 'RR_FN_TIMEOUT', 'RR_FN_MIN', 'RR_FAILFAST', 'RR_STRICT',
+                       'RR_EXACT', 'RR_NANSTRICT', 'RR_FAULTS', 'RR_STATES', 'RR_SHOW', 'RR_COV', 'RR_CALLCOUNT', 'RR_DUMP',
+                       'RR_DUMP_SEEDED', 'RR_OURS_HASH', 'RR_WORDS_WHY', 'RR_REL_DETAIL', 'RR_BAD', 'RR_WIDTH'))
+
+
+def not_standard(env):
+    """The settings in env (an os.environ) that keep a run from writing proof lines (checker audit 5 M7)."""
+    return (sorted(k for k, v in env.items() if v and k.startswith('RR_') and k not in PROOF_ENV)
+            + ([] if env.get('RR_TOPUP') == '10' else ['RR_TOPUP not 10']) + ([] if PPC else ['TU8GUEST']))
+
+
+def stale_rust(root):
+    """Checker audit 5 M5: why the Rust that ran may not be the commit a proof line names, or ''. The checkout has Rust
+    git doesn't hold, or a runner (RR_RUNNER / RR_RUNNER_NM) may not be built from the checkout's Rust
+    (proved.runner_fresh: its <runner>.rust stamp names other Rust or other bytes; with no stamp, it is older than a
+    Rust file of the checkout). With no RR_RUNNER, cargo runs the runner, built from this checkout."""
+    import proved
+    if proved.clean_rust(root) is None:
+        return 'the checkout has Rust changes git does not hold'
+    old = [k for k in ('RR_RUNNER', 'RR_RUNNER_NM') if os.environ.get(k) and not proved.runner_fresh(os.environ[k], root)]
+    return ('a runner not built from the checkout\'s Rust: ' + ' '.join(old)) if old else ''
+
+
+def write_proof(fails, seeds, n, specs, compared):
+    """RR_PROVED=<file>: one line per function this run took (proved.py's fields), `pass` only for a full pass of every
+    seed. None from a run that is not the gate's standard one (not_standard: checker audit 5 M7; tu8guest), that loaded
+    a module the checker hash does not cover, or whose Rust may not be its commit's (stale_rust, M5). The cases field is
+    the fewest cases a seed compared (checker audit 5 M6; before, the count asked for)."""
+    loose = not_standard(os.environ)
+    here = os.path.normpath(os.path.join(os.path.dirname(os.path.abspath(__file__)), '..'))
+    extra = []
+    if not loose:
+        import datetime, proved
+        extra = sorted(os.path.relpath(m.__file__, here).replace(os.sep, '/') for m in list(sys.modules.values())
+                       if getattr(m, '__file__', None) and os.path.normpath(m.__file__).startswith(here))
+        extra = [m for m in extra if m not in proved.MODULES and m != 'proved.py']
+    stale = '' if extra or loose else stale_rust(os.path.join(here, '..', '..'))
+    if extra or loose or _rebound() or stale:
+        why = ('modules the checker hash leaves out: ' + ' '.join(extra) if extra else 'not the standard run: ' + ' '.join(loose)
+               if loose else 'harness names rebound during the run (checker audit 5 H2): ' + ' '.join(_rebound())
+               if _rebound() else stale)
+        print(f'RR_PROVED: no proof lines ({why})', file=sys.stderr)
+        return
+    try:
+        commit = subprocess.run(['git', 'rev-parse', '--short=10', 'HEAD'], cwd=here, capture_output=True, text=True).stdout.strip()
+    except OSError:
+        commit = ''
+    ck, now = proved.checker_hash(here), datetime.datetime.now(datetime.timezone.utc).strftime('%Y-%m-%dT%H:%M:%SZ')
+    sd = f'{seeds[0]}-{seeds[-1]}' if len(seeds) > 1 and seeds == list(range(seeds[0], seeds[-1] + 1)) else '.'.join(map(str, seeds))
+    with open(os.environ['RR_PROVED'], 'a', encoding='utf-8') as f:
+        f.writelines(f'{fn:08X},{sd},{compared.get(fn, 0)},{"fail" if k else "pass"},{ck},{specs[fn]},{commit or "unknown"},{now}\n'
+                     for fn, k in fails.items())
+
+
+def selftest_audit4():
+    """Checker audit 4 on made-up data: L8 (the 'd' kind), L9 (the compared stack) and L10 (the labelled ops)."""
+    import capstone, random
+    # L10: each op added is labelled, in its plain and its VMX128 form; fctiwz (console-checked) and fadd are not.
+    md = capstone.Cs(capstone.CS_ARCH_PPC, capstone.CS_MODE_BIG_ENDIAN | capstone.CS_MODE_64)
+    for w, m in ((0x102013CA, 'vctsxs'), (0x1020138A, 'vctuxs'), (0x1020120A, 'vrfin'), (0x1020124A, 'vrfiz'),
+                 (0x1020128A, 'vrfip'), (0x102012CA, 'vrfim'), (0xEC201030, 'fres'), (0xFC20165C, 'fctid'),
+                 (0xFC20101C, 'fctiw'), (0xFC20101D, 'CR1 (fctiw.)'), (0xFC20101E, ''), (0xFC21102A, ''),
+                 (0x7C632214, ''), (0x18201230, 'vcfpsxws128'), (0x18201270, 'vcfpuxws128'), (0x18201370, 'vrfin128'),
+                 (0x18201330, 'vrfim128'), (0x182013B0, 'vrfip128'), (0x182013F0, 'vrfiz128'), (0x182017F0, 'vupkd3d128')):
+        assert _emu_op(w, 0x82000000, md) == m, (hex(w), _emu_op(w, 0x82000000, md), m)
+    # L8: a spec's floats as kinds; the draws; the x line's rounded single.
+    old = SPECS.get(0x82000001)
+    try:
+        spec(0x82000001, floats='fdf')
+        assert (SPECS[0x82000001]['floats'], SPECS[0x82000001]['doubles']) == (3, (1,))
+        spec(0x82000001, floats=2)
+        assert SPECS[0x82000001]['floats'] == 2 and 'doubles' not in SPECS[0x82000001]
+    finally:
+        SPECS.pop(0x82000001)
+        if old is not None:
+            SPECS[0x82000001] = old
+    rng, kinds = random.Random(5), set()
+    for _ in range(4000):
+        v = double_arg(rng, {}, 1.5)
+        kinds.add('single' if v == 1.5 else 'near' if bitsf32(f32sat(v)) == 1.5 else 'nan' if v != v else
+                  'past' if abs(v) > 3.5e38 or abs(v) < 1e-45 else 'plain')
+    assert kinds == {'single', 'near', 'past', 'plain', 'nan'}, kinds
+    for _ in range(2000):
+        assert 2.0 <= double_arg(rng, {'float_range': (2.0, 3.0)}, 2.5) <= 3.0
+        assert double_arg(rng, {'float_range': (0, 9), 'float_values': [2.5]}, 2.5) in (
+            2.5, math.nextafter(2.5, 9), math.nextafter(2.5, 0))
+        assert math.isfinite(double_arg(rng, {'float_finite': True}, 1.0))
+    assert all(struct.pack('>d', double_arg(rng, {}, bitsf32(0x7FC00000))).hex() == '7ff8000000000000' for _ in range(50))
+    assert f32sat(1e300) == 0x7F800000 and f32sat(-1e300) == 0xFF800000 and f32sat(1.5) == f32bits(1.5)
+    # L9: only a pointer at or above the entry r1 starts the compared stack, from the lowest one.
+    sp = 0x703F0000
+    assert stack_out([0, 0x40001000, sp - 4, 0x82000000, STACK_HI], sp) is None
+    assert stack_out([sp + 0x200, 5, sp + 0x100], sp) == sp + 0x100 and stack_out([sp], sp) == sp
+
+
 def main():
-    want_fns = [int(a, 16) for a in sys.argv[1:]] or sorted(SPECS)
+    if sys.argv[1:] == ['--spec-hashes']:
+        # Checker audit 2 item 13: every spec's hash, for proved.py and the map (an RR_PROVED line names its row's).
+        print(''.join(f'{k:08X},{spec_hash(k)}\n' for k in sorted(SPECS)), end='')
+        return
+    if sys.argv[1:] == ['--selftest']:
+        # Checker audit 5 M7: only the gate's settings write proof lines.
+        assert not_standard({'RR_TOPUP': '10', 'RR_CACHE': 'c', 'RR_SEEDS': '11-26', 'RR_PROVED': 'p', 'PATH': 'x'}) == []
+        assert not_standard({'RR_PROVED': 'p'}) == not_standard({'RR_TOPUP': '5'}) == ['RR_TOPUP not 10']
+        assert not_standard({'RR_TOPUP': '10', 'RR_MAX_INSNS': '9', 'RR_NO_STACK': '1', 'RR_CHUNK': ''}) == ['RR_MAX_INSNS', 'RR_NO_STACK']
+        # Checker audit 3 L3 on made-up words (the specs load first: GTA4_IMAGE).
+        assert float_nans_agree(0x7FC00000, 0xFFC00001) and float_nans_agree(0xFFFFFFFF, 0x7FC00000)   # quiet: any NaN of ours
+        assert not float_nans_agree(0xFFBFFFFF, 0xFFC00000) and not float_nans_agree(0x7F800001, 0x7F800001 | 0x400000)   # signalling
+        assert not float_nans_agree(0x7FC00000, 0x7F800000)                                             # ours an infinity
+        selftest_audit4()
+        # Checker audit 5 H2: a harness name swapped during a run (a build setting nan_equal) stops the proof lines.
+        was = nan_equal
+        globals()['nan_equal'] = lambda *a: True
+        assert _rebound() == ['nan_equal'], _rebound()
+        globals()['nan_equal'] = was
+        assert not _rebound(), _rebound()
+        # Checker audit 5 M12: a global read by a spec helper's helper's helper moves the spec's hash (the old one: not).
+        exec(compile('_ST5 = [1]\ndef _st5c(): return _ST5[0]\ndef _st5b(): return _st5c()\ndef _st5a(rng, c, a): _st5b()\n',
+                     '<string>', 'exec'), globals())
+        spec(0x82000001, build=_st5a)
+        h = spec_hash(0x82000001), repr(_stable(SPECS[0x82000001]))
+        _ST5[0] = 2
+        assert spec_hash(0x82000001) != h[0] and repr(_stable(SPECS[0x82000001])) == h[1]
+        spec(0x82000001, args='p', tol={'abs': 1e-3})   # nothing cut: the hash its proof lines carry, as before
+        import hashlib
+        assert spec_hash(0x82000001) == hashlib.sha256(repr(_stable(SPECS[0x82000001])).encode()).hexdigest()[:12]
+        SPECS.pop(0x82000001)
+        print('renderready_native self-test: ok')
+        return
+    want_fns =[int(a, 16) for a in sys.argv[1:]] or sorted(SPECS)
+    if os.environ.get('PPCRUN_COVERAGE') and len(want_fns) == 1 and want_fns[0] in SPECS:
+        # Checker audit 2 M15: this row's coverage files are named <row>_<pid>.txt, and <row>.credit lists what they may
+        # credit: the function the spec runs. coverage.py credits nothing else from them (a callee another row's check
+        # ran is that row's, not the callee's). Checker audit 5 M16: not its `inline` callees either: they ran inside
+        # it, but their port was compared only through it, never alone.
+        s0_, k0_ = SPECS[want_fns[0]], want_fns[0]
+        os.environ['PPCRUN_COVERAGE_ROW'] = f'{k0_:08X}_'
+        with open(os.path.join(os.environ['PPCRUN_COVERAGE'], f'{k0_:08X}.credit'), 'w') as f_:
+            f_.write(f"{s0_.get('at', k0_):08X}\n")
+    if len(want_fns) == 1 and want_fns[0] not in SPECS:
+        # Checker audit 2 H2: one fixed line and exit 3 for "this address has no spec", so a gate can tell it from a
+        # crash (a spec helper's KeyError on an address printed the same last line as a missing spec, and passed).
+        print(f'{want_fns[0]:08X}: no RR spec for this address', flush=True)
+        sys.exit(3)
     if PPC and len(want_fns) == 1 and SPECS.get(want_fns[0], {}).get('default_nan'):
         # default_nan=True: this function's check takes ppcrun's plain float ops with the default NaN (ppcrun.DEFAULT_NAN).
         import ppcrun
@@ -2551,11 +3786,15 @@ def main():
             r['th'].join(timeout=5)
             text = r['out'].decode('utf-8', 'replace')
             timed_out = r['timed_out']
-            if timed_out and re.search(rf'^{fn:08X}: \d+/\d+ cases match', text, re.M):
-                # It finished its cases but hung on the way out: keep its result.
+            res = re.findall(rf'^{fn:08X}: .*$', text, re.M)
+            if timed_out and any(re.match(rf'{fn:08X}: \d+/\d+ cases match', l) for l in res):
+                # It finished its cases but hung on the way out: keep its result, a pass only when every seed gave
+                # one full-match line and no other result line came (checker audit M11: with RR_SEEDS one passing
+                # seed's line passed a run whose next seed missed and then hung).
                 timed_out = False
-                p.returncode = 0 if re.search(rf'^{fn:08X}: (\d+)/\1 cases match', text, re.M) and \
-                    not re.search(rf'^{fn:08X}: 0/0 |; short: ', text, re.M) else 1
+                full = [l for l in res if re.match(rf'{fn:08X}: ([1-9]\d*)/\1 cases match', l)
+                        and not re.search(r'; short: |; stopped|HUNG', l)]
+                p.returncode = 0 if len(full) == len(res) == len(seed_list()) else 1
             if timed_out:
                 sys.stdout.write(text if len(text) < 2000 else text[:2000] + '\n')
                 print(f'{fn:08X}: timed out after {r["cap"]:.0f} s', flush=True)
@@ -2606,14 +3845,36 @@ def main():
     pcr = g.read(0x7FFF0000, 0x100)   # specs may seed the thread's PCR (r13): put it back for each function
     # RR_SEEDS=11-26 (or 11,12,...): every seed in this one process, one result line each, as separate RR_SEED runs give
     # (each seed's case stream is its own; only the start-up is shared). Lines then end in `[seed S]`.
-    seeds_ = os.environ.get('RR_SEEDS')
-    seeds_ = ([x for r in seeds_.split(',') for x in range(int(r.split('-')[0]), int(r.split('-')[-1]) + 1)]
-              if seeds_ else [int(os.environ.get('RR_SEED', 1))])
+    seeds_ = seed_list()
     missed_ = set()     # RR_FAILFAST: the functions that already missed in an earlier seed
+    # RR_PROVED (checker audit 2 item 13): each function's failures over its seeds, `failed` after its run less before.
+    proof_, last_, compared_ = {}, None, {}      # compared_: the fewest cases a seed compared (checker audit 5 M6)
+    specs_ = {f_: spec_hash(f_) for f_ in want_fns} if os.environ.get('RR_PROVED') else {}
     for seed_, fn in [(s_, f_) for s_ in seeds_ for f_ in want_fns]:
+        if last_:
+            proof_[last_[0]] = proof_.get(last_[0], 0) + failed - last_[1]
+        last_ = (fn, failed)
         if fn in missed_:
             continue
         tag_ = f' [seed {seed_}]' if os.environ.get('RR_SEEDS') else ''
+        if SPECS[fn]['ret'] not in ('r3', 'f1', 'r3:64', 'f1:d', 'v1', 'void') and fn not in VOID_RESULTS:
+            print(f"{fn:08X}: spec names no result: give it ret='r3' or 'f1', or ret='void' when the function returns "
+                  f"nothing (checker audit H3; void_results.py lists the ones the exe's code shows){tag_}")
+            failed += 1
+            continue
+        sa_ = short_args(fn)
+        if sa_:
+            print(f"{fn:08X}: the spec sets fewer arguments than the function reads: its first block reads {', '.join(sa_)} "
+                  f"before writing it, which no case sets (0 every time; checker audit 2 L21): give args / floats "
+                  f"one more letter each{tag_}")
+            failed += 1
+            continue
+        if fn in WIDE_RESULTS and SPECS[fn]['ret'] != WIDE_RESULTS[fn] and not SPECS[fn].get('ret_why'):
+            print(f"{fn:08X}: a caller reads the result as {WIDE_RESULTS[fn]} but the spec compares ret={SPECS[fn]['ret']!r}: "
+                  f"give it ret={WIDE_RESULTS[fn]!r} (the port: gta4_data::native::wide_result) or ret_why='reason' "
+                  f"(checker audit M5; wide_results.py lists the callers){tag_}")
+            failed += 1
+            continue
         g.write(0x7FFF0000, pcr)
         rng = random.Random(seed_ * 0x10000 + (fn & 0xFFFF))
         # max_insns (spec): the row's own cap on the exe's instructions a case (RR_MAX_INSNS still wins; 3M without).
@@ -2630,7 +3891,7 @@ def main():
             for _ in range(200):
                 vmxpatch.fma(1.0, 1.0, 1.0)
         import pickle
-        cpath = cache_path(fn, seed_, SPECS[fn].get('cases', n),
+        cpath = cache_path(fn, seed_, case_count(SPECS[fn], n),
                            os.environ.get('RR_PLANT_EVERY') or SPECS[fn].get('plant_every', 10), image)
         cached = None
         if cpath and os.path.exists(cpath):
@@ -2656,7 +3917,7 @@ def main():
         # RR_STATES=<folder>: each kept case's random state saved (<fn>_<seed>.pkl: kept index -> case number, state), so
         # RR_REPLAY=<file>:<kept index> runs that one case again alone, on the same inputs.
         import pickle
-        states, ks = {}, range(base.get('cases', n))
+        states, ks = {}, range(case_count(base, n))
         if os.environ.get('RR_REPLAY'):
             _f, _i = os.environ['RR_REPLAY'].rsplit(':', 1)
             _k, _st = pickle.load(open(_f, 'rb'))[int(_i)]
@@ -2683,6 +3944,7 @@ def main():
         acc_ = ([], [], [], [], [], [], [], []) if cpath and cached is None else None
         acc_bytes_ = 0
         n_ok = n_all = n_calls = n_shown = 0
+        n_dist = n_redraw = 0   # compared cases with an M7 disturbance (a WK line), and of those a spec value (` v`)
         hangs_ = []     # the cases (their numbers) that ran over RR_CASE_SECS, the exe's or ours
         cov_ = collections.Counter()
         broke_ = stop_ = False
@@ -2706,6 +3968,7 @@ def main():
                 if DROPS.get('Hung', 0) > hung0_:
                     hangs_.append(k)
                     print(f'HANG {fn:08X} case {k}: the exe still ran after RR_CASE_SECS ({CASE_SECS} s){tag_}', flush=True)
+                topup_cov(r is not None)     # (before the plain run below, whose own coverage is then let go)
                 if est_ and r is not None:
                     # The plain run: the same case from the same random state, its sites' results plain.
                     after_, sp1_ = rng.getstate(), []
@@ -2725,7 +3988,7 @@ def main():
                     seen_p.append(sp1_)
                 EST[:] = [None, None]
                 SPECS[fn] = base
-                topup_cov(r is not None)
+                topup_cov(False)
                 if r is None:
                     dropped += not (hangs_ and hangs_[-1] == k)
                     continue
@@ -2782,6 +4045,9 @@ def main():
             ours_hung_ = []
             out, got = run_cases(runner, root, lines, f'{fn:08X}', lambda i: states.get(base_ + i, (base_ + i,))[0], ours_hung_)
             hangs_ += [states.get(base_ + i, (base_ + i,))[0] for i in ours_hung_]
+            # call_mem (checker audit 2 H4): ours gives its hashes after a tab.
+            got_cm = [l_.partition('\t')[2] for l_ in got]
+            got = [l_.partition('\t')[0] for l_ in got]
             if out.returncode:
                 print(out.stderr[-2000:])
                 failed += 1
@@ -2803,6 +4069,10 @@ def main():
             # short_ok: {callees}: printf-likes; ours passes the registers its format takes, the rest of the exe's are stale.
             if SPECS[fn].get('short_ok'):
                 want = [trim_stale(e, r, SPECS[fn]['short_ok']) for e, r in zip(want, got)] + want[len(got):]
+            # call_wide: an upper half that is only its low word extended is not compared when ours passes none.
+            wide_ = _WIDE_LOG.get(SPECS[fn].get('at', fn))
+            if wide_:
+                want = [trim_stale(e, r, set(wide_), wide_plain(wide_)) for e, r in zip(want, got)] + want[len(got):]
             # queries: [callees] that only answer a question that cannot change during the call (the display's shape): how
             # many times each is asked is not compared, so their calls are taken out of both sides' logs (answer them by
             # answer_tree or fixed, so the other answers do not move).
@@ -3003,8 +4273,10 @@ def main():
                 # flip_bound (magpie's 2026-11-15 flip bound, traced per case): a spec callable
                 # `flip_bound(end, init, args)` giving [(label, gap, bound)]: each decision the case's outcome turns on,
                 # the exe's deciding value's distance from its boundary, and its bound (2 ulp of the largest term
-                # feeding it plus the traced keys of what feeds it). A case that still misses counts as a flip when one
-                # of its decisions is within its bound; each is listed with its gap and bound.
+                # feeding it plus the traced keys of what feeds it). A case that still misses and has one of its
+                # decisions within its bound is listed with its gap and bound, but stays a miss (checker audit M7: what
+                # ours wrote was never compared with the exe's other-side outcome, so any wrong word near a boundary
+                # passed; est_sites, which runs the exe both ways, is the way to excuse a flip).
                 fl_ = []
                 for i in bad:
                     e_ = want[i].split(' | ')
@@ -3019,19 +4291,31 @@ def main():
                     if rows_:
                         fl_.append((i, rows_))
                 if fl_:
-                    print(f'  flip_bound: {len(fl_)} counted flips' + ''.join(
+                    print(f'  flip_bound: {len(fl_)} misses near a boundary (still misses)' + ''.join(
                         f'; case {n_all + i}: ' + ', '.join(f'{l_} gap {g_:.3g} bound {b_:.3g}' for l_, g_, b_ in r_) for i, r_ in fl_))
-                    flipped_ = {i for i, _ in fl_}
-                    bad = [i for i in bad if i not in flipped_]
+            # call_mem (checker audit 2 H4): the memory written by each answered call must match too (queries' calls left
+            # out, as in the log).
+            cmq_ = {f'{a_:x}' for a_ in SPECS[fn].get('queries', ())}
+            cmt_ = lambda t: [x_ for x_ in t.split() if x_.split(':')[0] not in cmq_]
+            cm_bad_ = {i for i in range(min(len(want), len(got))) if cmt_(getattr(floats[i], 'callmem', '')) != cmt_(got_cm[i])}
+            if cm_bad_ - set(bad):
+                print(f'  call_mem: {len(cm_bad_ - set(bad))} cases match at the end but not in the memory written before a call')
+            bad = sorted(set(bad) | cm_bad_)
             for i in bad[:max(0, int(os.environ.get('RR_BAD', 2)) - n_shown)]:
                 n_shown += 1
                 wd = int(os.environ.get('RR_WIDTH', 600))
                 print(f'  case {n_all + i}:\n    exe  {want[i][:wd]}\n    ours {got[i][:wd]}')
+                if i in cm_bad_ and want[i] == got[i]:
+                    a_, b_ = cmt_(floats[i].callmem), cmt_(got_cm[i])
+                    k_ = next((k for k, (x, y) in enumerate(zip(a_, b_)) if x != y), min(len(a_), len(b_)))
+                    print(f'    memory before call {k_} differs: exe {" ".join(a_[k_:k_ + 1])} ours {" ".join(b_[k_:k_ + 1])}')
             if len(got) != len(want):
                 print(f'  ours gave {len(got)} answers for {len(want)}')
             ok = len(want) - len(bad) if len(got) == len(want) else 0
             calls = sum(w.count('(') for w in want)
             n_ok, n_all, n_calls = n_ok + ok, n_all + len(want), n_calls + calls
+            wk_n = [l_ for l_ in lines if l_.startswith('WK ')]
+            n_dist, n_redraw = n_dist + len(wk_n), n_redraw + sum(l_.endswith(' v') for l_ in wk_n)
             if FAILFAST and ok != len(want):
                 # RR_FAILFAST: a miss in this chunk; the function fails whatever the rest give.
                 failfast_ = stop_ = True
@@ -3086,19 +4370,56 @@ def main():
         hung_ = f'; {len(hangs_)} HUNG' if hangs_ else ''
         stopped_ = (f'; stopped: all {all_faulted_} cases of the first chunk faulted' if all_faulted_ else
                     '; stopped at the first chunk with a miss (RR_FAILFAST)' if failfast_ else '')
+        # Checker audit M2: a case that hit an instruction ppcrun can't run is a fail, never just a drop (the cases on
+        # that path were replaced, so ours was never compared there); and more than half the drawn cases dropped is a
+        # fail unless the spec gives max_drop=(share, 'why'): a function passing on its few surviving cases.
+        unsup_ = DROPS.get('Unsupported', 0)
+        lim_ = SPECS[fn].get('max_drop')
+        lim_ = lim_[0] if isinstance(lim_, tuple) and len(lim_) == 2 and str(lim_[1]).strip() else 0.5
+        share_ = dropped / (n_all + dropped) if n_all + dropped else 0.0
+        drop_ = ((f'; {unsup_} cases hit an instruction ppcrun cannot run' if unsup_ else '') +
+                 (f'; {share_:.0%} dropped, over the {lim_:.0%} limit' if share_ > lim_ else ''))
         DROPS.clear()
+        narrow_ = ', '.join(k for k, v in sorted(SPECS[fn].items()) if narrowing(k, v))
+        narrow_ = f'; narrowed by: {narrow_}' if narrow_ else ''   # never a fail by itself (drop_ is)
+        bare_ = unreasoned(SPECS[fn])   # checker audit 3 M5: proved.py counts no pass while these have no <key>_why
+        narrow_ += f'; no written reason: {", ".join(bare_)}' if bare_ else ''
+        emu_ = ', '.join(emulator_exact(fn)) if PPC else ''
+        narrow_ += f'; emulator-exact: {emu_}' if emu_ else ''   # never a fail either (M13)
+        # Checker audit 5 (section 8): how many compared cases had the M7 disturbance, and how many of those took one of
+        # the word's spec values (Case.m7_bytes) rather than a random word. Text only: never a fail.
+        m7_ = f'; {n_dist} loads disturbed ({n_redraw} to a spec value)' if n_dist else ''
         if TOPUP:
             short_ = ((f'; short: {n_all} of {target_n} compared' if all_faulted_ or failfast_ else
                        f'; short: {n_all} of {target_n} compared within the cap of {TOPUP * target_n} drawn') if n_all < target_n else '')
-            print(f'{fn:08X}: {n_ok}/{n_all} cases match ({n_all} compared of {n_all + dropped} drawn, {dropped} dropped: the exe faulted{why}; {n_calls} calls made{short_}{stopped_}){hung_}{tag_}')
+            print(f'{fn:08X}: {n_ok}/{n_all} cases match ({n_all} compared of {n_all + dropped} drawn, {dropped} dropped: the exe faulted{why}; {n_calls} calls made{m7_}{short_}{stopped_}{drop_}{narrow_}){hung_}{tag_}')
             failed += n_all < target_n
         else:
-            print(f'{fn:08X}: {n_ok}/{n_all} cases match ({dropped} dropped: the exe faulted{why}; {n_calls} calls made{stopped_}){hung_}{tag_}')
+            print(f'{fn:08X}: {n_ok}/{n_all} cases match ({dropped} dropped: the exe faulted{why}; {n_calls} calls made{m7_}{stopped_}{drop_}{narrow_}){hung_}{tag_}')
         if os.environ.get('RR_CALLCOUNT'):
             print('  reached', ' '.join(f'{k:x}:{v}' for k, v in sorted(CALLCOUNT.items())))
             CALLCOUNT.clear()
-        failed += n_ok != n_all or not n_all or bool(hangs_)
+        compared_[fn] = min(compared_.get(fn, n_all), n_all)
+        failed += n_ok != n_all or not n_all or bool(hangs_) or bool(drop_)
+    if last_:
+        proof_[last_[0]] = proof_.get(last_[0], 0) + failed - last_[1]
+    if os.environ.get('RR_PROVED'):
+        write_proof(proof_, seeds_, n, specs_, compared_)
     sys.exit(1 if failed else 0)
+
+
+# Checker audit 5 H2 (see _who): checked here, at the end of loading, so a spec file exec'd anywhere is covered. Then
+# every name is pinned for _rebound, but the harness's own run state (the names its functions declare `global`).
+if _changed(_PRE_SPECS, _harness_now()):
+    sys.exit('renderready_native: a spec file rebinds the harness (checker audit 5 H2): ' + ' '.join(_changed(_PRE_SPECS, _harness_now())))
+import ast as _ast
+_RUN_STATE = {n for x in _ast.walk(_ast.parse(open(__file__, encoding='utf-8').read())) if isinstance(x, _ast.Global) for n in x.names}
+_PINNED = {k: w for k, w in _harness_now(mods=False).items() if k not in _RUN_STATE}
+
+
+def _rebound():
+    """The names rebound since loading ended (a spec's build swapping nan_equal), for write_proof."""
+    return _changed(_PINNED, _harness_now(mods=False))
 
 
 if __name__ == '__main__':

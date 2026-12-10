@@ -170,8 +170,7 @@ def scan(checks_dir):
                 for a in node.names:
                     if a.name in module_env[node.module]: out[a.asname or a.name] = module_env[node.module][a.name]
         return out
-    found, empty = collections.defaultdict(set), []
-    for f in files:
+    def one(f):
         text = open(os.path.join(checks_dir, f), encoding='utf-8').read()
         tree = trees[f]
         env = _constants(tree, imported(tree))
@@ -208,7 +207,11 @@ def scan(checks_dir):
                     got |= _targets(node.args[0], env, at(node))
         for line in CHECKS_LINE.findall(text):
             got |= {int(a, 16) for a in ADDR.findall(line)}
-        got = {a for a in got if 0x82000000 <= a < 0x83000000}
+        return list({a for a in got if 0x82000000 <= a < 0x83000000})   # (a list: in the set's own order)
+    # each file on its own, so on all cores (proved.forkmap, 12-09), then gathered in file order as one loop did
+    from proved import forkmap
+    found, empty = collections.defaultdict(set), []
+    for f, got in zip(files, forkmap(one, files)):
         for a in got: found[a].add(f)
         if not got: empty.append(f)
     return found, empty
