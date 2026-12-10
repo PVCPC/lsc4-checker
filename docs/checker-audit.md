@@ -1,5 +1,8 @@
 # Checker audit: ways a wrong port can pass, or a function can read "strong" when it should not
 
+> **Since fixed.** The items below were fixed on LSC4 main after this audit. Line numbers are for the commit named
+> below, not for the files in this repository. See the README's Status section for what is still open.
+
 Read-only review of `origin/main` at `f83802f3f7` (2026-12-05) plus the repo manager's gate scripts.
 Nothing was changed. Line numbers are for that commit.
 

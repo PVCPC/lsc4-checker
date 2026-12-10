@@ -1,5 +1,8 @@
 # How LSC4 checks its ports
 
+> **Partly out of date.** This page describes the checker as of 2026-12-06. Where it and the code disagree, the
+> code is right; the README's Status section lists the known gaps.
+
 LSC4 is a rewrite of GTA IV's Xbox 360 game logic in Rust, one function at a time. This page explains how we decide that a rewritten function behaves like the original, what the result labels mean, and where the method falls short.
 
 Numbers are from the repository's main branch and its function index as rebuilt on 2026-12-06.
